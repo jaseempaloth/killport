@@ -1,0 +1,7 @@
+ 1  :80      1        nginx           root        priv
+ 2  :3000    12345    node            dev         dev
+ 3  :5000    916      ControlCe       jaseempal…  system
+ 4  :54764   36373    language_serv…  a_very_lo…  app
+
+  ℹ Compact view · system/priv protected · app/check review first · 4 ports listening
+

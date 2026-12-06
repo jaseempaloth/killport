@@ -1,0 +1,197 @@
+//! Safety labels: how careful to be before killing the process on a port.
+
+/// macOS system services, matched against the whole lowercased process name.
+const SYSTEM_PROCESSES: [&str; 14] = [
+    "airplayxpchelper",
+    "apsd",
+    "bluetoothd",
+    "configd",
+    "controlce",
+    "coreaudiod",
+    "distnoted",
+    "identityservicesd",
+    "launchd",
+    "mdnsresponder",
+    "rapportd",
+    "sharingd",
+    "syslogd",
+    "usereventagent",
+];
+
+/// Parts of app helper process names, matched anywhere in the lowercased name.
+const APP_SUPPORT_PATTERNS: [&str; 7] = [
+    "antigravi",
+    "code helper",
+    "electron",
+    "firefox",
+    "google",
+    "language_",
+    "safari",
+];
+
+/// Starts of development server process names, matched against the start of the
+/// lowercased name only, so `mongod` does not count as `go`.
+const DEV_PROCESS_PREFIXES: [&str; 11] = [
+    "bun", "cargo", "deno", "go", "java", "node", "php", "python", "rails", "ruby", "vite",
+];
+
+/// How careful to be before killing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    /// A common development server.
+    Normal,
+    /// Ask again before killing.
+    Caution,
+    /// Refuse a direct kill unless the user allows it.
+    Protected,
+}
+
+/// The label shown in the TYPE column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Label {
+    /// A port below 1024.
+    Priv,
+    /// A known macOS system service.
+    System,
+    /// An app helper process, not a dev server.
+    App,
+    /// A common development server.
+    Dev,
+    /// Anything else.
+    Check,
+}
+
+impl Label {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Priv => "priv",
+            Self::System => "system",
+            Self::App => "app",
+            Self::Dev => "dev",
+            Self::Check => "check",
+        }
+    }
+
+    pub fn level(self) -> Level {
+        match self {
+            Self::Priv | Self::System => Level::Protected,
+            Self::App | Self::Check => Level::Caution,
+            Self::Dev => Level::Normal,
+        }
+    }
+
+    /// Why the label applies, for confirmation prompts and refusals.
+    pub fn reason(self, process: &str) -> String {
+        match self {
+            Self::Priv => "Privileged ports usually belong to system services.".to_owned(),
+            Self::System => format!("{process} looks like a macOS system service."),
+            Self::App => format!("{process} looks like an app support process, not a dev server."),
+            Self::Dev => "Common development server process.".to_owned(),
+            Self::Check => "Unknown process. Check the PID before killing it.".to_owned(),
+        }
+    }
+}
+
+/// Labels the process on a port. The first matching rule wins.
+pub fn classify(port: u16, process: &str) -> Label {
+    let name = process.to_lowercase();
+
+    if port < 1024 {
+        Label::Priv
+    } else if SYSTEM_PROCESSES.contains(&name.as_str()) {
+        Label::System
+    } else if APP_SUPPORT_PATTERNS
+        .iter()
+        .any(|pattern| name.contains(pattern))
+    {
+        Label::App
+    } else if DEV_PROCESS_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        Label::Dev
+    } else {
+        Label::Check
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privileged_ports_are_protected_whatever_the_process() {
+        assert_eq!(classify(80, "node"), Label::Priv);
+        assert_eq!(classify(1023, "node"), Label::Priv);
+        assert_eq!(Label::Priv.level(), Level::Protected);
+    }
+
+    #[test]
+    fn known_macos_services_are_protected() {
+        assert_eq!(classify(5000, "ControlCe"), Label::System);
+        assert_eq!(classify(64314, "rapportd"), Label::System);
+        assert_eq!(Label::System.level(), Level::Protected);
+    }
+
+    #[test]
+    fn app_support_processes_need_caution() {
+        assert_eq!(classify(9222, "Google"), Label::App);
+        assert_eq!(classify(54764, "language_server_macos_arm"), Label::App);
+        assert_eq!(Label::App.level(), Level::Caution);
+    }
+
+    #[test]
+    fn common_dev_servers_are_normal() {
+        for process in [
+            "node", "nodemon", "python3", "Python", "cargo", "java", "php-fpm", "gopls",
+        ] {
+            assert_eq!(classify(3000, process), Label::Dev, "{process}");
+        }
+        assert_eq!(Label::Dev.level(), Level::Normal);
+    }
+
+    #[test]
+    fn dev_names_must_start_the_process_name() {
+        for process in [
+            "mongod",
+            "mongos",
+            "hugo",
+            "django",
+            "argocd",
+            "algolia",
+            "ubuntu-advantage",
+        ] {
+            assert_eq!(classify(27017, process), Label::Check, "{process}");
+        }
+    }
+
+    #[test]
+    fn unknown_processes_need_checking() {
+        assert_eq!(classify(6379, "redis-server"), Label::Check);
+        assert_eq!(Label::Check.level(), Level::Caution);
+    }
+
+    #[test]
+    fn reasons_match_v1() {
+        assert_eq!(
+            Label::System.reason("ControlCe"),
+            "ControlCe looks like a macOS system service."
+        );
+        assert_eq!(
+            Label::App.reason("Google"),
+            "Google looks like an app support process, not a dev server."
+        );
+        assert_eq!(
+            Label::Priv.reason("nginx"),
+            "Privileged ports usually belong to system services."
+        );
+        assert_eq!(
+            Label::Dev.reason("node"),
+            "Common development server process."
+        );
+        assert_eq!(
+            Label::Check.reason("x"),
+            "Unknown process. Check the PID before killing it."
+        );
+    }
+}

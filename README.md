@@ -5,85 +5,68 @@
   <strong>See every port in use. Kill what you don't need. One command.</strong>
   <br/><br/>
   <a href="#install"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-8B5CF6?style=flat-square" alt="Platform"></a>
-  <a href="https://nodejs.org"><img src="https://img.shields.io/badge/node-%3E%3D20.12-34D399?style=flat-square" alt="Node"></a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.100%2B-34D399?style=flat-square" alt="Rust"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-60A5FA?style=flat-square" alt="License"></a>
   <br/><br/>
 </p>
 
 ---
 
-Every developer hits this: _"What's on port 3000?"_ → Google → `lsof -iTCP -sTCP:LISTEN -P -n | grep 3000` → pipe through `awk` → copy the PID → `kill -9` → pray.
+Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -sTCP:LISTEN -P -n | grep 3000` → copy the PID → `kill -9` → hope.
 
-**killport** replaces all of that with one command. A clean TUI that scans your machine, shows every listening port in a color-coded table, and lets you kill any process interactively — or scriptably.
+**killport** replaces all of that with one command. It scans your machine, shows every listening port in a colour-coded table, and lets you kill a process from a menu or from a script.
 
 ```
   ╔════════════════════════════════════════╗
   ║  ⚓ killport  — port manager for devs  ║
   ╚════════════════════════════════════════╝
 
-  ┌──────┬──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┐
-  │ #    │ PORT     │ PID      │ PROCESS              │ USER         │ ADDRESS            │ PROTO  │ TYPE     │
-  ├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
-  │ 1    │ :3000    │ 42019    │ node                 │ dev          │ 127.0.0.1          │ TCP    │ dev      │
-  ├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
-  │ 2    │ :5000    │ 604      │ ControlCenter        │ dev          │ 0.0.0.0            │ TCP    │ check    │
-  ├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
-  │ 3    │ :5432    │ 789      │ postgres             │ postgres     │ 0.0.0.0            │ TCP    │ check    │
-  ├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
-  │ 4    │ :8080    │ 12911    │ java                 │ dev          │ 0.0.0.0            │ TCP    │ dev      │
-  └──────┴──────────┴──────────┴──────────────────────┴──────────────┴────────────────────┴────────┴──────────┘
+┌──────┬──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┐
+│ #    │ PORT     │ PID      │ PROCESS              │ USER         │ ADDRESS            │ PROTO  │ TYPE     │
+├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
+│ 1    │ :3000    │ 42019    │ node                 │ dev          │ 127.0.0.1          │ TCP    │ dev      │
+├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
+│ 2    │ :5000    │ 604      │ ControlCe            │ dev          │ 0.0.0.0            │ TCP    │ system   │
+├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
+│ 3    │ :5432    │ 789      │ postgres             │ postgres     │ 0.0.0.0            │ TCP    │ check    │
+├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
+│ 4    │ :8080    │ 12911    │ java                 │ dev          │ 0.0.0.0            │ TCP    │ dev      │
+└──────┴──────────┴──────────┴──────────────────────┴──────────────┴────────────────────┴────────┴──────────┘
 
   ℹ system/priv are protected · app/check means review before killing · 4 ports listening
 
-  ? Choose an action
-    Kill a port
-    Rescan
-  ❯ Exit
+? Choose an action
+  Kill a port
+  Rescan
+> Exit
 ```
 
----
+## Features
 
-## Table of Contents
-
-- [Install](#install)
-- [Quick Start](#quick-start)
-- [Usage](#usage)
-  - [Interactive Mode](#interactive-mode)
-  - [Filter by Port](#filter-by-port)
-  - [Direct Kill](#direct-kill)
-  - [Force Kill](#force-kill)
-  - [Protected Processes](#protected-processes)
-  - [Filter by Process](#filter-by-process)
-  - [JSON Output](#json-output)
-- [CLI Reference](#cli-reference)
-- [How It Works](#how-it-works)
-- [Security & Trust](#security--trust)
-- [Architecture](#architecture)
-- [API Reference](#api-reference)
-- [Troubleshooting](#troubleshooting)
-- [Contributing](#contributing)
-- [License](#license)
-
----
+- **Every listening TCP port in one table:** port, PID, process, user, address, protocol and a safety label. Narrow terminals get a compact view.
+- **Safety labels:** each process is marked `dev`, `app`, `check`, `system` or `priv`, so a dev server is easy to tell apart from a system service.
+- **Interactive menu:** pick a row, confirm, and killport stops it. Anything that isn't a known dev server asks a second time.
+- **Scriptable:** `--kill <port>` kills without a menu, `--json` prints machine-readable output, and exit codes tell scripts what happened.
+- **Gentle by default:** sends SIGTERM and waits up to 3 seconds for a clean shutdown before suggesting SIGKILL.
+- **Filters:** narrow the list with `--port` or `--process`.
+- **A single binary:** no runtime to install, no config files and no network access.
 
 ## Install
 
-### Global install (recommended)
+### macOS on Apple Silicon
 
 ```bash
-npm install -g killport
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/jaseempaloth/killport/releases/latest/download/killport-installer.sh | sh
 ```
 
-Then run from anywhere:
+The script downloads the prebuilt binary from the latest GitHub release and puts it in `~/.cargo/bin`.
+
+### Other Macs and Linux
+
+Build it with Rust 1.100 or newer ([rustup.rs](https://rustup.rs)):
 
 ```bash
-killport
-```
-
-### Run without installing
-
-```bash
-npx killport
+cargo install --git https://github.com/jaseempaloth/killport
 ```
 
 ### From source
@@ -91,127 +74,72 @@ npx killport
 ```bash
 git clone https://github.com/jaseempaloth/killport.git
 cd killport
-npm install
-npm link     # symlinks the `killport` command globally
+cargo install --path .
 ```
 
 ### Requirements
 
-| Dependency | Version |
-|------------|---------|
-| Node.js    | ≥ 20.12 |
-| OS         | macOS or Linux |
+- macOS or Linux
+- `lsof` (built into macOS). On Linux, `ss` or `netstat` is used when `lsof` is missing or sees nothing.
 
----
-
-## Quick Start
+## Quick start
 
 ```bash
-# See all listening ports and kill one interactively
+# See all listening ports and kill one from the menu
 killport
 
 # What's on port 3000?
-killport -p 3000
+killport --port 3000
 
 # Show only Node.js listeners
 killport --process node
 
-# Just kill port 3000, no questions asked
-killport -k 3000
+# Kill whatever is on port 3000, no menu
+killport --kill 3000
 
 # Pipe port data into another tool
-killport --json | jq '.[] | select(.port == 8080)'
+killport --json | jq '.[].port'
 ```
-
----
 
 ## Usage
 
-### Interactive Mode
+### Interactive mode
 
-```bash
-killport
-```
+Run `killport` in a terminal. After the table comes a menu:
 
-The default experience. killport scans your machine and presents:
+1. **Kill a port:** type the row number, then confirm. Processes not labelled `dev` ask for a second confirmation with the reason.
+2. **Rescan:** clears the screen and scans again.
+3. **Exit:** the default. Esc and Ctrl-C also leave the menu.
 
-1. **Port table** — every listening TCP port, sorted by port number
-2. **Action menu** — choose `Kill a port`, `Rescan`, or `Exit`
-3. **Confirmation** — asks before sending SIGTERM
-4. **Safety check** — system/app-looking processes ask for extra confirmation
-5. **Graceful escalation** — if the process survives SIGTERM, offers SIGKILL
+When stdin is not a terminal (in a pipe or a script), killport prints the table and exits without a menu.
 
-The `TYPE` column helps separate likely dev servers from things you probably should not kill:
-
-| Type | Meaning |
-|------|---------|
-| `dev` | Common development process such as `node`, `python`, `java`, or `vite` |
-| `app` | Browser/editor/app support process; review before killing |
-| `check` | Unknown process; check the PID before killing |
-| `system` | Known macOS service; protected from direct kill by default |
-| `priv` | Privileged port below 1024; protected from direct kill by default |
-
-### Filter by Port
-
-```bash
-killport --port 3000
-# or
-killport -p 3000
-```
-
-Shows only the process listening on port 3000. Still enters interactive mode if a match is found.
-
-### Direct Kill
+### Direct kill
 
 ```bash
 killport --kill 3000
-# or
-killport -k 3000
 ```
 
-Non-interactive. Finds the process on port 3000 and sends **SIGTERM** immediately. Useful in scripts or when you know exactly what you want dead.
-
-If the process doesn't exit within 500ms, killport reports that it is still running. Re-run with `--force` to send SIGKILL.
-
-### Force Kill
+killport sends SIGTERM to the process listening on port 3000. It then checks every 100 ms, for up to 3 seconds, whether the process has exited. If it is still running, killport asks whether to send SIGKILL; outside a terminal it tells you to re-run with `--force`.
 
 ```bash
 killport --kill 3000 --force
-# or
-killport -k 3000 -f
 ```
 
-Skips SIGTERM entirely and sends **SIGKILL** (signal 9). The process is terminated immediately with no chance to clean up. Use when graceful shutdown isn't working.
+`--force` sends SIGKILL straight away.
 
-### Protected Processes
+### Protected processes
+
+Ports below 1024 and known macOS system services are protected. `--kill` refuses them unless you pass `--allow-protected`:
 
 ```bash
-killport --kill 5000
-# Refuses protected system/privileged entries by default
-
 killport --kill 5000 --allow-protected
-# Allows the kill if you are sure
 ```
 
-Known system services and privileged ports are protected from direct `--kill` by default. In interactive mode, killport shows a warning badge and asks for one more confirmation before killing app/system-looking processes.
-
-### Filter by Process
-
-```bash
-killport --process node
-# or
-killport --proc postgres
-```
-
-Filters the table or JSON output to command names containing the given text. Matching is case-insensitive.
-
-### JSON Output
+### JSON output
 
 ```bash
 killport --json
 ```
-
-Outputs the port list as a JSON array — perfect for piping into `jq`, scripts, or monitoring tools.
 
 ```json
 [
@@ -227,15 +155,9 @@ Outputs the port list as a JSON array — perfect for piping into `jq`, scripts,
 ]
 ```
 
-Combine with `--port` to filter:
+`--port` and `--process` filter the JSON too. `--json` can't be combined with `--kill`.
 
-```bash
-killport --json --port 5432
-```
-
----
-
-## CLI Reference
+## CLI reference
 
 ```
 killport [options]
@@ -243,28 +165,38 @@ killport [options]
 
 | Option | Short | Argument | Description |
 |--------|-------|----------|-------------|
-| `--port` | `-p` | `<number>` | Filter results to a specific port |
-| `--process` | — | `<text>` | Filter results by process name |
-| `--proc` | — | `<text>` | Alias for `--process` |
-| `--kill` | `-k` | `<number>` | Kill the process on a port (non-interactive) |
-| `--force` | `-f` | — | Send SIGKILL instead of SIGTERM (use with `--kill`) |
-| `--allow-protected` | — | — | Permit direct kill for protected system/privileged entries |
-| `--json` | — | — | Output port data as JSON |
-| `--help` | `-h` | — | Show help text |
-| `--version` | `-v` | — | Print version number |
+| `--port` | `-p` | `<1-65535>` | Show only this port |
+| `--process` | | `<text>` | Show only processes whose name contains the text, ignoring case. Alias: `--proc` |
+| `--kill` | `-k` | `<1-65535>` | Kill the process listening on this port, without the menu |
+| `--force` | `-f` | | Send SIGKILL instead of SIGTERM. Needs `--kill` |
+| `--allow-protected` | | | Allow `--kill` on a protected process |
+| `--json` | | | Print the port list as JSON |
+| `--help` | `-h` | | Show help |
+| `--version` | `-v` | | Print the version |
 
-### Exit Codes
+### Exit codes
 
 | Code | Meaning |
 |------|---------|
 | `0` | Success |
-| `1` | No process found on the specified port, or kill failed |
+| `1` | No process on the `--kill` port, the kill failed, the scan failed, or the OS isn't supported |
+| `2` | Invalid flags or values |
 
----
+### Safety labels
 
-## How It Works
+| Label | Meaning | `--kill` without `--allow-protected` |
+|-------|---------|-------------------------------------|
+| `dev` | Name starts with a common dev server (`node`, `python`, `java`, `ruby`, `php`, `deno`, `bun`, `cargo`, `go`, `rails`, `vite`) | Kills |
+| `app` | An app helper (browsers, Electron, editor helpers) | Kills |
+| `check` | Unknown process | Kills |
+| `system` | A known macOS system service | Refuses |
+| `priv` | Port below 1024 | Refuses |
 
-killport uses **`lsof`** under the hood — the same tool you'd use manually, but it handles the ugly syntax for you.
+In the menu, everything except `dev` asks for a second confirmation.
+
+## How it works
+
+killport runs `lsof` with fixed arguments:
 
 ```
 lsof -iTCP -sTCP:LISTEN -P -n
@@ -272,217 +204,47 @@ lsof -iTCP -sTCP:LISTEN -P -n
 
 | Flag | What it does |
 |------|-------------|
-| `-iTCP` | Show only TCP connections |
-| `-sTCP:LISTEN` | Filter to LISTEN state only |
-| `-P` | Don't resolve port numbers to service names |
-| `-n` | Don't resolve IP addresses to hostnames |
+| `-iTCP` | Only TCP sockets |
+| `-sTCP:LISTEN` | Only sockets in the LISTEN state |
+| `-P` | Don't turn port numbers into service names |
+| `-n` | Don't turn IP addresses into host names |
 
-The raw output is parsed, de-duplicated (same PID + port shown once, even if listening on both IPv4 and IPv6), and sorted by port number.
+The output is parsed, de-duplicated (a process listening on both IPv4 and IPv6 shows once), and sorted by port, then PID. On Linux, if `lsof` is missing or finds nothing, killport runs `netstat -tlnp`, then `ss -Htlnp`.
 
-### Kill Flow
-
-```
-SIGTERM (graceful) → wait 500ms → still alive? → offer SIGKILL (force)
-```
-
-- **SIGTERM** (signal 15): Asks the process to shut down cleanly. Most well-written processes handle this.
-- **SIGKILL** (signal 9): Forces immediate termination. The process gets no chance to clean up (close files, release sockets, etc).
-
-### Linux Fallback
-
-On Linux, if `lsof` isn't installed, killport falls back to:
-
-```bash
-netstat -tlnp || ss -tlnp
-```
-
----
-
-## Security & Trust
-
-killport is a local-only, read-then-act tool. Here's exactly what it does and doesn't do — you can verify every claim by reading the source (it's ~400 lines total).
-
-### Permissions Model
-
-| Action | What runs under the hood | Scope |
-|--------|--------------------------|-------|
-| **Scan ports** | `lsof -iTCP -sTCP:LISTEN -P -n` | Read-only. Lists open sockets — identical to running `lsof` yourself. |
-| **Kill a process** | Node `process.kill(pid, 'SIGTERM')` or `process.kill(pid, 'SIGKILL')` | Write. Only executes after explicit user confirmation in interactive mode. |
-| **Check if alive** | Node `process.kill(pid, 0)` | Read-only. Signal 0 checks existence without affecting the process. |
-
-### What killport does NOT do
-
-- **No network requests** — zero outbound connections, no telemetry, no analytics, no update checks
-- **No file system writes** — no config files, no logs, no temp files, no dotfiles
-- **No background processes** — runs, shows results, exits. Nothing lingers.
-- **No access to secrets** — doesn't read environment variables, keychains, SSH keys, or credentials
-- **No shell injection** — port scanning uses structured command arguments, and process signals use Node's `process.kill()` API
-
-### Kill Safety
-
-The kill flow is designed to prevent accidents:
+### Kill flow
 
 ```
-1. You see the full port table with process names and PIDs
-2. You arrow-key select a specific process
-3. Confirmation prompt asks "Kill <process> on :<port>?" → default: No
-4. SIGTERM sent (graceful shutdown)
-5. If process survives in interactive mode → second prompt: "Force kill?" → default: No
+SIGTERM → check every 100 ms for up to 3 s → still running? → offer SIGKILL (or suggest --force)
 ```
 
-- In **interactive mode**: two confirmation gates before anything dies
-- In **`--kill` mode**: sends SIGTERM first (graceful), and uses SIGKILL only with explicit `--force`
-- killport can only kill processes **owned by your user** — system processes require `sudo`
+- **SIGTERM** asks the process to shut down cleanly.
+- **SIGKILL** stops it immediately, with no chance to clean up.
 
-### Dependencies
+## Security and trust
 
-| Package | Downloads/week | Purpose | Network access |
-|---------|---------------|---------|----------------|
-| [chalk](https://www.npmjs.com/package/chalk) | ~250M | Terminal colors | None |
-| [cli-table3](https://www.npmjs.com/package/cli-table3) | ~30M | Table rendering | None |
-| [inquirer](https://www.npmjs.com/package/inquirer) | ~40M | Interactive prompts | None |
-| [ora](https://www.npmjs.com/package/ora) | ~40M | Spinner animation | None |
+killport is a local, read-then-act tool.
 
-All four are widely audited, maintained, and have **zero network capabilities**. Total dependency tree: 52 packages, all pure formatting/UI utilities.
+| Action | What runs | Scope |
+|--------|-----------|-------|
+| Scan ports | `lsof` (or `netstat`/`ss` on Linux) with fixed arguments, without a shell | Read-only |
+| Kill a process | the `kill` system call with SIGTERM or SIGKILL | Only after confirmation in the menu, or when you pass `--kill` |
+| Check if a process is alive | the `kill` system call with signal 0 | Read-only |
 
-### Audit it yourself
+**What killport does not do:**
+- **No network:** no telemetry, no analytics, no update checks.
+- **No files:** no config files, logs or temp files.
+- **Nothing left running:** it runs, shows results and exits.
+- **No secrets:** it reads no credentials. The environment variables it looks at are terminal and colour settings, such as `NO_COLOR`, `CLICOLOR`, `COLORTERM` and `TERM`.
+- **Never a process group:** it only signals single positive PIDs, never 0 or a negative number, which `kill` would apply to whole process groups.
+- **Names can't take over your terminal:** process, user and address names come from other programs, so control characters in them are shown as `?`.
 
-```bash
-# Check the full dependency tree
-npm ls --all
-
-# Verify no install/postinstall scripts run hidden code
-npm pkg get scripts
-
-# Read the entire source — it's 3 files
-wc -l src/*.js   # ~520 lines total
-```
-
----
-
-## Architecture
-
-```
-killport/
-├── bin/
-│   └── killport.js          # CLI entry point (shebang + ESM import)
-├── src/
-│   ├── index.js            # Main orchestrator
-│   │                         ├── Argument parsing
-│   │                         ├── Interactive kill flow (inquirer prompts)
-│   │                         ├── Direct kill flow
-│   │                         └── JSON output mode
-│   ├── ports.js             # Port scanning & process management
-│   │                         ├── parseLsof()      — macOS/Linux primary
-│   │                         ├── parseNetstat()    — Linux fallback
-│   │                         ├── getListeningPorts()
-│   │                         ├── killProcess()
-│   │                         └── isProcessRunning()
-│   └── display.js           # TUI rendering layer
-│                             ├── Theme (color tokens)
-│                             ├── printBanner()
-│                             ├── printPortTable()
-│                             ├── printKillSuccess()
-│                             └── printKillError()
-├── package.json
-└── README.md
-```
-
-### Dependencies
-
-| Package | Purpose |
-|---------|---------|
-| [chalk](https://github.com/chalk/chalk) v5 | Terminal string styling (ESM) |
-| [cli-table3](https://github.com/cli-table/cli-table3) | Unicode table rendering |
-| [inquirer](https://github.com/SBoudrias/Inquirer.js) | Interactive prompts (list, confirm) |
-| [ora](https://github.com/sindresorhus/ora) | Elegant terminal spinners |
-
-Zero native dependencies. Pure JavaScript.
-
----
-
-## API Reference
-
-killport is primarily a CLI, but the core modules can be imported directly.
-
-### `ports.js`
-
-#### `getListeningPorts(): PortEntry[]`
-
-Scans the machine and returns all listening TCP ports.
-
-```js
-import { getListeningPorts } from './src/ports.js';
-
-const ports = getListeningPorts();
-// [{ protocol, localAddress, port, pid, process, user, state }, ...]
-```
-
-**Returns:**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `protocol` | `string` | `"TCP"` or `"TCP6"` |
-| `localAddress` | `string` | Bind address (e.g., `"127.0.0.1"`, `"0.0.0.0"`) |
-| `port` | `number` | Port number |
-| `pid` | `number` | Process ID |
-| `process` | `string` | Process/command name |
-| `user` | `string` | Owner username |
-| `state` | `string` | Always `"LISTEN"` |
-
-#### `killProcess(pid: number, force?: boolean): void`
-
-Sends a signal to terminate a process.
-
-```js
-import { killProcess } from './src/ports.js';
-
-killProcess(42019);         // SIGTERM (graceful)
-killProcess(42019, true);   // SIGKILL (force)
-```
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `pid` | `number` | — | Process ID to kill |
-| `force` | `boolean` | `false` | `true` = SIGKILL, `false` = SIGTERM |
-
-**Throws:** If the `kill` command fails (e.g., permission denied).
-
-#### `isProcessRunning(pid: number): boolean`
-
-Checks whether a process is still alive.
-
-```js
-import { isProcessRunning } from './src/ports.js';
-
-isProcessRunning(42019);  // true or false
-```
-
-### `display.js`
-
-#### Theme Tokens
-
-The display module exports a `theme` object with styled chalk functions:
-
-| Token | Color | Use |
-|-------|-------|-----|
-| `theme.brand` | Violet `#A78BFA` | Branding, headers |
-| `theme.accent` | Emerald `#34D399` | Success indicators |
-| `theme.warn` | Amber `#FBBF24` | Privileged ports, warnings |
-| `theme.danger` | Red `#F87171` | Errors, failures |
-| `theme.muted` | Gray `#6B7280` | Secondary text |
-| `theme.port` | Sky Blue `#60A5FA` | Port numbers |
-| `theme.pid` | Purple `#C084FC` | Process IDs |
-| `theme.process` | Pink `#F9A8D4` | Process names |
-| `theme.user` | Cyan `#67E8F9` | Usernames |
-
----
+killport's own code contains no `unsafe` Rust. It can only kill processes your user may signal; anything else needs `sudo`.
 
 ## Troubleshooting
 
-### "No listening ports found" but I know ports are in use
+### "No listening ports found" but ports are in use
 
-On macOS, `lsof` may not show ports owned by other users unless you run with elevated privileges:
+`lsof` may not show ports owned by other users unless you run it with elevated privileges:
 
 ```bash
 sudo killport
@@ -490,7 +252,7 @@ sudo killport
 
 ### "Permission denied" when killing a process
 
-The process is owned by another user or is a system service. Escalate:
+The process belongs to another user or to the system:
 
 ```bash
 sudo killport --kill 80
@@ -498,80 +260,66 @@ sudo killport --kill 80
 
 ### Ports show `ControlCe` as the process name
 
-That's macOS **Control Center** — it uses ports 5000 and 7000 for AirPlay Receiver. You can disable it in **System Settings → General → AirDrop & Handoff → AirPlay Receiver**.
+That's macOS **Control Center**, which uses ports 5000 and 7000 for AirPlay Receiver. You can turn it off in **System Settings → General → AirDrop & Handoff → AirPlay Receiver**.
 
-### Process names are truncated
+### Process names are cut short
 
-`lsof` truncates command names to ~9 characters by default (e.g., `language_` instead of `language_server`). This is a limitation of `lsof`, not killport. The PID is always accurate — you can use `ps -p <PID> -o comm=` to see the full command.
+`lsof` shortens command names to about 9 characters (`language_` instead of `language_server`). The PID is always exact; `ps -p <PID> -o comm=` shows the full name.
 
-### killport doesn't work on Windows
+### Windows
 
-killport relies on Unix tools (`lsof`, `kill`) and is designed for **macOS** and **Linux** only. On Windows, consider using `netstat -ano` or [TCPView](https://learn.microsoft.com/en-us/sysinternals/downloads/tcpview).
+killport relies on Unix tools and supports **macOS** and **Linux** only. On Windows, try `netstat -ano` or [TCPView](https://learn.microsoft.com/en-us/sysinternals/downloads/tcpview).
 
----
+## Recipes
 
-## Common Recipes
-
-### Kill everything on port 3000 in a script
+Free port 3000 in a script, whatever is on it:
 
 ```bash
 killport --kill 3000 --force 2>/dev/null || true
 ```
 
-### List all Node.js processes with ports
+List the Node.js processes that hold ports:
 
 ```bash
 killport --json | jq '.[] | select(.process == "node")'
 ```
 
-### Watch ports in real time
+Check whether a port is free before starting a server:
 
 ```bash
-watch -n 2 'killport --json | jq length'
-```
-
-### Check if a port is free before starting a server
-
-```bash
-if killport --json --port 3000 | jq -e 'length > 0' > /dev/null 2>&1; then
-  echo "Port 3000 is taken!"
+if [ "$(killport --json --port 3000 | jq length)" -gt 0 ]; then
+  echo "Port 3000 is taken"
   killport --kill 3000
 fi
-npm start
 ```
 
-### Count listening ports
+Count listening ports:
 
 ```bash
 killport --json | jq length
 ```
 
----
-
-## Contributing
-
-1. Fork the repo
-2. Create a feature branch (`git checkout -b feat/my-feature`)
-3. Commit your changes (`git commit -m 'Add some feature'`)
-4. Push to the branch (`git push origin feat/my-feature`)
-5. Open a Pull Request
-
-### Development
+## Development
 
 ```bash
 git clone https://github.com/jaseempaloth/killport.git
 cd killport
-npm install
-
-# Run locally
-node bin/killport.js
-
-# Link globally for testing
-npm link
-killport
+cargo run              # run locally
+cargo test             # unit and integration tests
+cargo fmt --check      # formatting
+cargo clippy --all-targets -- -D warnings
 ```
 
----
+Some integration tests start their own short-lived TCP listener and kill it, to exercise `--kill` for real.
+
+### Releasing
+
+Push a version tag that matches `version` in `Cargo.toml`. The release workflow, generated by [dist](https://github.com/axodotdev/cargo-dist), builds the Apple Silicon binary and the install script and attaches them to a GitHub release:
+
+```bash
+git tag v2.0.0
+git push origin v2.0.0
+```
 
 ## License
 

@@ -1,0 +1,2 @@
+  ✓ No listening ports found. Your machine is quiet.
+
