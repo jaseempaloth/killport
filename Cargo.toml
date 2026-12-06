@@ -1,0 +1,39 @@
+[package]
+name = "killport"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.100"
+description = "See every port in use. Kill what you don't need. One command."
+license = "MIT"
+repository = "https://github.com/jaseempaloth/killport"
+# Released as binaries on GitHub. The name `killport` on crates.io belongs to another project.
+publish = false
+
+# Build release binaries with dist even though the crate is not published.
+[package.metadata.dist]
+dist = true
+
+[dependencies]
+anstream = "1.0.1"
+anstyle = "1.0.15"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+indicatif = "0.18.6"
+inquire = { version = "0.9.5", default-features = false, features = ["crossterm"] }
+rustix = { version = "1.1.6", features = ["process"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+terminal_size = "0.4.4"
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+signal-hook = "0.4.6"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
