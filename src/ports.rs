@@ -1,13 +1,13 @@
 //! Finding listening TCP ports by running `lsof`, `netstat` or `ss` and parsing their output.
 
 use std::collections::HashSet;
-use std::io::Read;
-use std::process::{Command, ExitStatus, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
+
+use crate::command;
+use crate::docker::Container;
 
 /// How long `lsof`, `netstat` or `ss` may run before it is stopped.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,6 +33,9 @@ pub struct PortEntry {
     /// The working directory: usually the project folder of a dev server. Filled in by
     /// [`crate::context::add_context`]; `-` until then or when it can't be read.
     pub cwd: String,
+    /// The Docker container that publishes the port, when Docker owns it. Filled in by
+    /// [`crate::docker::attach_containers`]; `null` in JSON otherwise.
+    pub container: Option<Container>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -85,8 +88,8 @@ pub fn filter_by_port(ports: Vec<PortEntry>, port: Option<u16>) -> Vec<PortEntry
         .collect()
 }
 
-/// Keeps the entries whose process name, full command line or working directory contains
-/// `text`, ignoring case, or all of them when `text` is `None`.
+/// Keeps the entries whose process name, full command line, working directory or Docker
+/// container name contains `text`, ignoring case, or all of them when `text` is `None`.
 ///
 /// Run it after [`crate::context::add_context`]: until then `command` and `cwd` are `-`
 /// and only the name can match. A `-` that stands for an unread value never matches.
@@ -100,23 +103,32 @@ pub fn filter_by_process(ports: Vec<PortEntry>, text: Option<&str>) -> Vec<PortE
         .collect()
 }
 
-/// Whether the name, command or folder of `entry` contains `needle`, which is lowercase.
+/// Whether the name, command, folder or container name of `entry` contains `needle`,
+/// which is lowercase.
 fn matches_process(entry: &PortEntry, needle: &str) -> bool {
     let contains = |value: &str| value.to_lowercase().contains(needle);
     contains(&entry.process)
         || [&entry.command, &entry.cwd]
             .into_iter()
             .any(|value| value != UNKNOWN && contains(value))
+        || entry
+            .container
+            .as_ref()
+            .is_some_and(|container| contains(&container.name))
 }
 
 fn scan_lsof() -> Result<Vec<PortEntry>> {
     // -iTCP -sTCP:LISTEN: listening TCP sockets only. -P -n: don't resolve port or host names.
-    let (status, stdout) = run("lsof", &["-iTCP", "-sTCP:LISTEN", "-P", "-n"])?;
-    match status.code() {
-        Some(0) => Ok(parse_lsof_output(&stdout)),
+    let output = command::run(
+        "lsof",
+        &["-iTCP", "-sTCP:LISTEN", "-P", "-n"],
+        COMMAND_TIMEOUT,
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(parse_lsof_output(&output.stdout)),
         // lsof exits 1 when no socket matches.
         Some(1) => Ok(Vec::new()),
-        _ => bail!("lsof exited with {status}"),
+        _ => bail!("lsof exited with {}", output.status),
     }
 }
 
@@ -129,61 +141,11 @@ fn scan_netstat_or_ss() -> Result<Vec<PortEntry>> {
 }
 
 fn run_successfully(program: &str, args: &[&str]) -> Result<String> {
-    let (status, stdout) = run(program, args)?;
-    if !status.success() {
-        bail!("{program} exited with {status}");
+    let output = command::run(program, args, COMMAND_TIMEOUT)?;
+    if !output.status.success() {
+        bail!("{program} exited with {}", output.status);
     }
-    Ok(stdout)
-}
-
-/// Runs a program with no input and returns its exit status and stdout.
-/// Stops it after [`COMMAND_TIMEOUT`].
-fn run(program: &str, args: &[&str]) -> Result<(ExitStatus, String)> {
-    let mut command = Command::new(program);
-    command.args(args);
-    run_command(command, COMMAND_TIMEOUT)
-}
-
-/// Runs `command` with no input and returns its exit status and stdout.
-/// Stops it after `timeout`.
-pub(crate) fn run_command(mut command: Command, timeout: Duration) -> Result<(ExitStatus, String)> {
-    let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("could not run {program}"))?;
-
-    let mut stdout = child.stdout.take().context("stdout was not captured")?;
-    // Read on another thread so a large output can't fill the pipe and block the program.
-    let reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            // Best effort: the timeout is the error worth reporting, not a failed kill.
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "{program} timed out after {} seconds",
-                timeout.as_secs_f32()
-            );
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-
-    let bytes = reader
-        .join()
-        .map_err(|_| anyhow!("reading {program} output panicked"))?
-        .with_context(|| format!("could not read {program} output"))?;
-    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    Ok(output.stdout)
 }
 
 /// Parses `lsof -iTCP -sTCP:LISTEN -P -n` output.
@@ -223,6 +185,7 @@ pub fn parse_lsof_output(output: &str) -> Vec<PortEntry> {
             state: State::Listen,
             command: UNKNOWN.to_owned(),
             cwd: UNKNOWN.to_owned(),
+            container: None,
         });
     }
 
@@ -273,6 +236,7 @@ pub fn parse_netstat_output(output: &str) -> Vec<PortEntry> {
             state: State::Listen,
             command: UNKNOWN.to_owned(),
             cwd: UNKNOWN.to_owned(),
+            container: None,
         });
     }
 
@@ -311,6 +275,7 @@ pub fn parse_ss_output(output: &str) -> Vec<PortEntry> {
             state: State::Listen,
             command: UNKNOWN.to_owned(),
             cwd: UNKNOWN.to_owned(),
+            container: None,
         });
     }
 
@@ -340,21 +305,25 @@ fn find_ss_process(info: &str) -> Option<(String, u32)> {
     (!name.is_empty()).then(|| (name.to_owned(), pid))
 }
 
-/// Splits `address:port`. Removes the brackets around IPv6 addresses and shows the
-/// wildcard addresses `*` and `::` as `0.0.0.0`.
+/// Splits `address:port`, normalising the address with [`normalize_address`].
 fn parse_endpoint(endpoint: &str) -> Option<(String, u16)> {
     let (address, port) = endpoint.rsplit_once(':')?;
     let port = port.parse().ok()?;
+    Some((normalize_address(address), port))
+}
+
+/// Removes the brackets around IPv6 addresses and shows the wildcard addresses `*`, `::`
+/// and the empty address as `0.0.0.0`.
+pub(crate) fn normalize_address(address: &str) -> String {
     let address = address
         .strip_prefix('[')
         .and_then(|inner| inner.strip_suffix(']'))
         .unwrap_or(address);
-    let address = if address.is_empty() || address == "*" || address == "::" {
-        "0.0.0.0"
+    if address.is_empty() || address == "*" || address == "::" {
+        "0.0.0.0".to_owned()
     } else {
-        address
-    };
-    Some((address.to_owned(), port))
+        address.to_owned()
+    }
 }
 
 fn is_digits(text: &str) -> bool {
@@ -395,6 +364,7 @@ mod tests {
             state: State::Listen,
             command: UNKNOWN.to_owned(),
             cwd: UNKNOWN.to_owned(),
+            container: None,
         }
     }
 
@@ -605,6 +575,28 @@ LISTEN 0      128       0.0.0.0:22       0.0.0.0:*
     }
 
     #[test]
+    fn process_filter_matches_the_container_name_ignoring_case() {
+        let mut docker = entry(Protocol::Tcp, "127.0.0.1", 5432, 7, "com.docke", "dev");
+        docker.container = Some(Container {
+            id: "4f2a9c1b7e3d".to_owned(),
+            name: "web-Postgres-1".to_owned(),
+        });
+        let ports = vec![
+            entry(Protocol::Tcp, "0.0.0.0", 3000, 1, "node", "dev"),
+            docker,
+        ];
+
+        assert_eq!(
+            filter_by_process(ports.clone(), Some("postgres")),
+            vec![ports[1].clone()]
+        );
+        assert_eq!(
+            filter_by_process(ports.clone(), Some("docke")),
+            vec![ports[1].clone()]
+        );
+    }
+
+    #[test]
     fn port_and_process_filters_combine() {
         let ports = filter_by_port(processes_with_context(), Some(3000));
         assert_eq!(filter_by_process(ports.clone(), Some("next")), ports);
@@ -612,7 +604,7 @@ LISTEN 0      128       0.0.0.0:22       0.0.0.0:*
     }
 
     #[test]
-    fn json_has_the_v1_keys_then_command_and_cwd() {
+    fn json_has_the_v1_keys_then_command_cwd_and_container() {
         let mut entry = entry(Protocol::Tcp6, "::1", 5432, 999, "postgres", "dev");
         entry.command = "postgres -D /usr/local/var/postgres".to_owned();
         entry.cwd = "/usr/local/var/postgres".to_owned();
@@ -630,7 +622,24 @@ LISTEN 0      128       0.0.0.0:22       0.0.0.0:*
                 "state": "LISTEN",
                 "command": "postgres -D /usr/local/var/postgres",
                 "cwd": "/usr/local/var/postgres",
+                "container": null,
             })
+        );
+    }
+
+    #[test]
+    fn json_container_is_the_container_name() {
+        let mut docker = entry(Protocol::Tcp, "127.0.0.1", 5432, 7, "com.docke", "dev");
+        docker.container = Some(Container {
+            id: "4f2a9c1b7e3d".to_owned(),
+            name: "web-postgres-1".to_owned(),
+        });
+        let text = serde_json::to_string(&docker).expect("entry serializes");
+
+        // `container` is the name, after the seven keys v1 had and `command` and `cwd`.
+        assert!(
+            text.ends_with(r#","cwd":"-","container":"web-postgres-1"}"#),
+            "{text}"
         );
     }
 

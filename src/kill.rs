@@ -1,4 +1,7 @@
 //! Killing the process on a port: `--kill`, `--force` and `--allow-protected`.
+//!
+//! [`action_for`] decides what killing an entry means; [`perform`] carries it out. A
+//! port owned by Docker's port forwarder stops its container and never signals Docker.
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -9,6 +12,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 
 use crate::display::{Theme, in_folder, paint, paint_prompt, printable, start_spinner};
+use crate::docker::{self, Container};
 use crate::ports::PortEntry;
 use crate::safety::{self, Label, Level};
 
@@ -20,35 +24,67 @@ const EXIT_POLL: Duration = Duration::from_millis(100);
 /// Folders in messages are shown whole, however long.
 const FULL_FOLDER: usize = usize::MAX;
 
-/// Why `--kill` will not act on a port.
+/// Why killport will not act on a port.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal<'a> {
     /// Nothing is listening on the port (after the `--port`/`--process` filters).
     NotFound,
     /// The process is protected and `--allow-protected` was not given.
     Protected { target: &'a PortEntry, label: Label },
+    /// Docker's port forwarder owns the port, but `docker ps` named no container for it.
+    /// The only process left to kill is Docker itself, so nothing allows this.
+    NoContainer { target: &'a PortEntry },
 }
 
-/// Picks the process to kill on `port`: the first one listed, which has the lowest PID.
+/// What killing an entry means.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action<'a> {
+    /// Signal the process.
+    Signal(&'a PortEntry),
+    /// Stop the Docker container that publishes the port.
+    StopContainer {
+        target: &'a PortEntry,
+        container: &'a Container,
+    },
+}
+
+/// Picks the entry to kill on `port`, the first one listed (the lowest PID), and decides
+/// what killing it means with [`action_for`].
 ///
 /// # Errors
 ///
-/// Refuses when nothing listens on the port, or when the process is protected and
-/// `allow_protected` is false.
+/// Refuses when nothing listens on the port, or when [`action_for`] refuses.
 pub fn choose_target(
     ports: &[PortEntry],
     port: u16,
     allow_protected: bool,
-) -> Result<&PortEntry, Refusal<'_>> {
+) -> Result<Action<'_>, Refusal<'_>> {
     let target = ports
         .iter()
         .find(|entry| entry.port == port)
         .ok_or(Refusal::NotFound)?;
+    action_for(target, allow_protected)
+}
+
+/// Decides what killing `target` means. A Docker-owned port stops its container; any
+/// other process is signalled.
+///
+/// # Errors
+///
+/// Refuses a Docker-owned port with no container, whatever `allow_protected` says, and a
+/// protected process when `allow_protected` is false.
+pub fn action_for(target: &PortEntry, allow_protected: bool) -> Result<Action<'_>, Refusal<'_>> {
+    if docker::is_docker_owner(&target.process) {
+        return match &target.container {
+            Some(container) => Ok(Action::StopContainer { target, container }),
+            None => Err(Refusal::NoContainer { target }),
+        };
+    }
     let label = safety::classify(target.port, &target.process);
     if label.level() == Level::Protected && !allow_protected {
         return Err(Refusal::Protected { target, label });
     }
-    Ok(target)
+    Ok(Action::Signal(target))
 }
 
 /// Runs `--kill <port>` against the scanned ports and returns the exit code.
@@ -60,23 +96,32 @@ pub fn direct_kill(
     theme: &Theme,
 ) -> ExitCode {
     match choose_target(ports, port, allow_protected) {
-        Ok(target) => {
+        Ok(action) => {
             let can_prompt = std::io::stdin().is_terminal();
-            if perform_kill(target, force, can_prompt, theme) {
+            if perform(&action, force, can_prompt, theme) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
             }
         }
-        Err(Refusal::NotFound) => {
+        Err(refusal) => {
+            print_refusal(&refusal, port, theme);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Prints why killport won't act on `port`, on stderr.
+pub fn print_refusal(refusal: &Refusal<'_>, port: u16, theme: &Theme) {
+    match refusal {
+        Refusal::NotFound => {
             anstream::eprintln!(
                 "\n  {} No process found listening on port {}\n",
                 paint(theme.danger, "✗"),
                 paint(theme.port, format!(":{port}")),
             );
-            ExitCode::FAILURE
         }
-        Err(Refusal::Protected { target, label }) => {
+        Refusal::Protected { target, label } => {
             anstream::eprintln!(
                 "\n  {} Refusing to kill protected {} process {} (PID {}){} on {}",
                 paint(theme.danger, "✗"),
@@ -94,7 +139,70 @@ pub fn direct_kill(
                     format!("{reason} Re-run with --allow-protected if you are sure.")
                 ),
             );
-            ExitCode::FAILURE
+        }
+        Refusal::NoContainer { target } => {
+            anstream::eprintln!(
+                "\n  {} Refusing to kill Docker ({}, PID {}) on {}",
+                paint(theme.danger, "✗"),
+                paint(theme.process, printable(&target.process)),
+                paint(theme.pid, target.pid),
+                paint(theme.port, format!(":{}", target.port)),
+            );
+            anstream::eprintln!(
+                "    {}\n",
+                paint(
+                    theme.muted,
+                    "Docker forwards this port, but `docker ps` named no container for it, \
+                     and killport won't kill Docker's own process. \
+                     Stop the container with `docker stop` instead."
+                ),
+            );
+        }
+    }
+}
+
+/// Carries out `action` and reports the result. Returns whether it succeeded.
+pub fn perform(action: &Action<'_>, force: bool, can_prompt: bool, theme: &Theme) -> bool {
+    match action {
+        Action::Signal(target) => perform_kill(target, force, can_prompt, theme),
+        Action::StopContainer { target, container } => {
+            stop_container(target, container, force, theme)
+        }
+    }
+}
+
+/// Runs `docker stop`, or `docker kill` when `force`, and reports the result. Docker
+/// waits for the container to exit before it answers.
+fn stop_container(target: &PortEntry, container: &Container, force: bool, theme: &Theme) -> bool {
+    let name = printable(&container.name);
+    let (verb, done) = if force {
+        ("kill", "Killed")
+    } else {
+        ("stop", "Stopped")
+    };
+    let spinner = start_spinner(format!("Running docker {verb} {name}..."));
+    let result = docker::stop(container, force);
+    spinner.finish_and_clear();
+
+    match result {
+        Ok(()) => {
+            anstream::println!(
+                "\n  {} {done} container {} on port {}\n",
+                paint(theme.accent, "✓"),
+                paint(theme.process, &name),
+                paint(theme.port, format!(":{}", target.port)),
+            );
+            true
+        }
+        Err(reason) => {
+            anstream::eprintln!(
+                "\n  {} Failed to {verb} container {} on port {}",
+                paint(theme.danger, "✗"),
+                paint(theme.process, &name),
+                paint(theme.port, format!(":{}", target.port)),
+            );
+            anstream::eprintln!("    {}\n", paint(theme.muted, printable(&reason)));
+            false
         }
     }
 }
@@ -102,7 +210,9 @@ pub fn direct_kill(
 /// Sends SIGTERM, or SIGKILL when `force`, waits up to [`EXIT_TIMEOUT`] for the process
 /// to exit, and reports the result. If the process survives SIGTERM and `can_prompt`,
 /// asks whether to send SIGKILL. Returns whether the process exited.
-pub fn perform_kill(target: &PortEntry, force: bool, can_prompt: bool, theme: &Theme) -> bool {
+///
+/// Reached only through [`perform`], so a Docker-owned PID is never signalled.
+fn perform_kill(target: &PortEntry, force: bool, can_prompt: bool, theme: &Theme) -> bool {
     let (signal, signal_name) = if force {
         (Signal::KILL, "SIGKILL")
     } else {
@@ -265,6 +375,17 @@ mod tests {
             state: State::Listen,
             command: UNKNOWN.to_owned(),
             cwd: UNKNOWN.to_owned(),
+            container: None,
+        }
+    }
+
+    fn docker_entry(port: u16, process: &str, container: Option<&str>) -> PortEntry {
+        PortEntry {
+            container: container.map(|name| Container {
+                id: "4f2a9c1b7e3d".to_owned(),
+                name: name.to_owned(),
+            }),
+            ..entry(port, 11684, process)
         }
     }
 
@@ -276,8 +397,14 @@ mod tests {
             entry(8080, 5, "java"),
         ];
 
-        assert_eq!(choose_target(&ports, 3000, false), Ok(&ports[0]));
-        assert_eq!(choose_target(&ports, 8080, false), Ok(&ports[2]));
+        assert_eq!(
+            choose_target(&ports, 3000, false),
+            Ok(Action::Signal(&ports[0]))
+        );
+        assert_eq!(
+            choose_target(&ports, 8080, false),
+            Ok(Action::Signal(&ports[2]))
+        );
     }
 
     #[test]
@@ -305,15 +432,66 @@ mod tests {
                 label: Label::System
             })
         );
-        assert_eq!(choose_target(&ports, 80, true), Ok(&ports[0]));
-        assert_eq!(choose_target(&ports, 5000, true), Ok(&ports[1]));
+        assert_eq!(
+            choose_target(&ports, 80, true),
+            Ok(Action::Signal(&ports[0]))
+        );
+        assert_eq!(
+            choose_target(&ports, 5000, true),
+            Ok(Action::Signal(&ports[1]))
+        );
     }
 
     #[test]
     fn caution_entries_are_not_refused() {
         let ports = vec![entry(6379, 42, "redis-server"), entry(9222, 43, "Google")];
-        assert_eq!(choose_target(&ports, 6379, false), Ok(&ports[0]));
-        assert_eq!(choose_target(&ports, 9222, false), Ok(&ports[1]));
+        assert_eq!(
+            choose_target(&ports, 6379, false),
+            Ok(Action::Signal(&ports[0]))
+        );
+        assert_eq!(
+            choose_target(&ports, 9222, false),
+            Ok(Action::Signal(&ports[1]))
+        );
+    }
+
+    #[test]
+    fn docker_ports_stop_their_container() {
+        // Port 80 too: a container publishing a privileged port is still a container.
+        for (port, process) in [(5432, "com.docke"), (80, "com.docke"), (8080, "docker-pr")] {
+            let ports = vec![docker_entry(port, process, Some("web-postgres-1"))];
+            let container = ports[0].container.as_ref().expect("has a container");
+
+            for allow_protected in [false, true] {
+                assert_eq!(
+                    choose_target(&ports, port, allow_protected),
+                    Ok(Action::StopContainer {
+                        target: &ports[0],
+                        container
+                    }),
+                    "{process} on {port}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn docker_ports_without_a_container_are_always_refused() {
+        for (port, process) in [(5432, "com.docke"), (80, "com.docker.backend")] {
+            let ports = vec![docker_entry(port, process, None)];
+
+            for allow_protected in [false, true] {
+                assert_eq!(
+                    choose_target(&ports, port, allow_protected),
+                    Err(Refusal::NoContainer { target: &ports[0] }),
+                    "{process} on {port}"
+                );
+                assert_eq!(
+                    action_for(&ports[0], allow_protected),
+                    Err(Refusal::NoContainer { target: &ports[0] })
+                );
+            }
+        }
     }
 
     #[test]

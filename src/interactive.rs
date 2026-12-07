@@ -4,7 +4,7 @@ use inquire::validator::Validation;
 use inquire::{Confirm, Select, Text};
 
 use crate::display::{Theme, in_folder, paint, paint_prompt, printable};
-use crate::kill::perform_kill;
+use crate::kill::{self, Action};
 use crate::ports::PortEntry;
 use crate::safety::{self, Level};
 
@@ -48,7 +48,8 @@ pub fn run_menu(ports: &[PortEntry], theme: &Theme) -> Outcome {
     }
 }
 
-/// Asks for a row, confirms, asks again for anything not labelled `dev`, then kills.
+/// Asks for a row, confirms, asks again for anything not labelled `dev`, then kills the
+/// process, or stops the container for a Docker port.
 fn kill_from_menu(ports: &[PortEntry], theme: &Theme) {
     let count = ports.len();
     let message = paint_prompt(theme.brand, "Enter row number to kill:");
@@ -67,13 +68,30 @@ fn kill_from_menu(ports: &[PortEntry], theme: &Theme) {
     };
     let target = &ports[index];
 
-    let question = format!(
-        "Kill {} (PID {}){} on port {}?",
-        paint_prompt(theme.process, printable(&target.process)),
-        paint_prompt(theme.pid, target.pid),
-        paint_prompt(theme.folder, in_folder(&target.cwd, PROMPT_FOLDER_WIDTH)),
-        paint_prompt(theme.port, format!(":{}", target.port)),
-    );
+    // The menu asks before protected processes rather than refusing them, so only a
+    // Docker port with no container is refused, before any question.
+    let action = match kill::action_for(target, true) {
+        Ok(action) => action,
+        Err(refusal) => {
+            kill::print_refusal(&refusal, target.port, theme);
+            return;
+        }
+    };
+
+    let question = match &action {
+        Action::Signal(target) => format!(
+            "Kill {} (PID {}){} on port {}?",
+            paint_prompt(theme.process, printable(&target.process)),
+            paint_prompt(theme.pid, target.pid),
+            paint_prompt(theme.folder, in_folder(&target.cwd, PROMPT_FOLDER_WIDTH)),
+            paint_prompt(theme.port, format!(":{}", target.port)),
+        ),
+        Action::StopContainer { target, container } => format!(
+            "Stop Docker container {} on port {}?",
+            paint_prompt(theme.process, printable(&container.name)),
+            paint_prompt(theme.port, format!(":{}", target.port)),
+        ),
+    };
     if !confirm(&question) {
         anstream::println!("\n  {}\n", paint(theme.muted, "Cancelled."));
         return;
@@ -88,7 +106,7 @@ fn kill_from_menu(ports: &[PortEntry], theme: &Theme) {
         }
     }
 
-    perform_kill(target, false, true, theme);
+    kill::perform(&action, false, true, theme);
 }
 
 /// A yes/no question defaulting to no. Esc, Ctrl-C or a failed prompt count as no.
