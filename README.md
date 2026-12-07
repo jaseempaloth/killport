@@ -54,7 +54,7 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 - **Interactive menu:** pick a row, confirm, and killport stops it. Anything that isn't a known dev server asks a second time.
 - **Scriptable:** `--kill <port>` kills without a menu, `--json` prints machine-readable output, and exit codes tell scripts what happened.
 - **Gentle by default:** sends SIGTERM and waits up to 3 seconds for a clean shutdown before suggesting SIGKILL.
-- **Filters:** narrow the list with `--port` or `--process`.
+- **Filters:** narrow the list with `--port`, or with `--process`, which also searches the full command line and folder: `--process next` finds a `node` that is really Next.js.
 - **A single binary:** no runtime to install, no config files and no network access.
 
 ## Install
@@ -97,8 +97,11 @@ killport
 # What's on port 3000?
 killport --port 3000
 
-# Show only Node.js listeners
+# Show listeners whose name, command line or folder mentions node
 killport --process node
+
+# Find a project's server by its folder or command line
+killport --process shop-web
 
 # Kill whatever is on port 3000, no menu
 killport --kill 3000
@@ -180,7 +183,7 @@ killport [options]
 | Option | Short | Argument | Description |
 |--------|-------|----------|-------------|
 | `--port` | `-p` | `<1-65535>` | Show only this port |
-| `--process` | | `<text>` | Show only processes whose name contains the text, ignoring case. Alias: `--proc` |
+| `--process` | | `<text>` | Show only processes whose name, full command line or folder contains the text, ignoring case. Alias: `--proc` |
 | `--kill` | `-k` | `<1-65535>` | Kill the process listening on this port, without the menu |
 | `--force` | `-f` | | Send SIGKILL instead of SIGTERM. Needs `--kill` |
 | `--allow-protected` | | | Allow `--kill` on a protected process |
@@ -233,6 +236,8 @@ lsof -a -d cwd -Fpn -p <pid,pid,...>
 ```
 
 On Linux it reads `/proc/<pid>/cmdline` and `/proc/<pid>/cwd` instead. A value it can't read shows as `-`; it never stops the scan.
+
+`--port` filters before this step, so only that port's processes are asked about. `--process` filters after it, because it also matches the command line and folder.
 
 ### Kill flow
 
@@ -288,7 +293,7 @@ That's macOS **Control Center**, which uses ports 5000 and 7000 for AirPlay Rece
 
 ### Process names are cut short
 
-`lsof` shortens command names to about 9 characters (`language_` instead of `language_server`, `python3.1` instead of `python3.14`), and many dev servers run as plain `node` or `python3`. The folder under each row shows which project a process belongs to, and `killport --json` has the full command line in `command`: a `node` on port 3000 may turn out to be `next-server (v16.4.2)`.
+`lsof` shortens command names to about 9 characters (`language_` instead of `language_server`, `python3.1` instead of `python3.14`), and many dev servers run as plain `node` or `python3`. The folder under each row shows which project a process belongs to, and `killport --json` has the full command line in `command`: a `node` on port 3000 may turn out to be `next-server (v16.4.2)`. `--process` searches both, so `killport --process next` finds it.
 
 ### The folder shows `-`
 

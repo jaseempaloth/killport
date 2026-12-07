@@ -10,7 +10,7 @@ const EXAMPLES: &str = "\
 Examples:
   killport                 Interactive mode
   killport --port 3000     Filter by port
-  killport --process node  Filter by process name
+  killport --process next  Filter by name, command line or folder
   killport --kill 3000     Kill port directly
   killport --json          Machine-readable output";
 
@@ -32,7 +32,7 @@ pub struct Cli {
     #[arg(short, long, value_name = "NUM", value_parser = clap::value_parser!(u16).range(1..))]
     pub port: Option<u16>,
 
-    /// Filter results by process name
+    /// Filter by name, command line or folder
     #[arg(
         long,
         visible_alias = "proc",

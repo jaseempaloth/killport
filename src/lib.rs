@@ -27,9 +27,11 @@ pub fn run(cli: &Cli) -> ExitCode {
     loop {
         let spinner = (!cli.json).then(|| start_spinner("Scanning ports...".to_owned()));
         let scanned = ports::listening_ports().map(|ports| {
-            let mut ports = ports::filter(ports, cli.port, cli.process.as_deref());
+            // `--port` filters first, so command lines and folders are read only for its
+            // processes. `--process` matches those too, so it filters after they are read.
+            let mut ports = ports::filter_by_port(ports, cli.port);
             context::add_context(&mut ports);
-            ports
+            ports::filter_by_process(ports, cli.process.as_deref())
         });
         if let Some(spinner) = &spinner {
             spinner.finish_and_clear();

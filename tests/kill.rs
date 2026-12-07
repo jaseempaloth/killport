@@ -296,6 +296,31 @@ fn port_with_no_listener_is_an_error() {
 }
 
 #[test]
+fn process_filter_finds_what_to_kill_by_its_command_line() {
+    // The listener's name is the test binary's, cut to 9 characters; only its command
+    // line holds `listener_helper`.
+    let mut listener = Listener::start();
+
+    killport()
+        .args([
+            "--kill",
+            &listener.port.to_string(),
+            "--process",
+            "LISTENER_HELPER",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "(PID {}) in {} on port :{}",
+            listener.pid,
+            listener_folder(),
+            listener.port
+        )));
+
+    assert_eq!(listener.wait_for_exit().signal(), Some(SIGTERM));
+}
+
+#[test]
 fn filters_apply_before_choosing_what_to_kill() {
     let listener = Listener::start();
 

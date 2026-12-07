@@ -77,19 +77,36 @@ pub fn listening_ports() -> Result<Vec<PortEntry>> {
     }
 }
 
-/// Keeps entries on `port` (when given) whose process name contains `process`,
-/// ignoring case (when given).
-pub fn filter(ports: Vec<PortEntry>, port: Option<u16>, process: Option<&str>) -> Vec<PortEntry> {
-    let needle = process.map(str::to_lowercase);
+/// Keeps the entries on `port`, or all of them when `port` is `None`.
+pub fn filter_by_port(ports: Vec<PortEntry>, port: Option<u16>) -> Vec<PortEntry> {
     ports
         .into_iter()
         .filter(|entry| port.is_none_or(|port| entry.port == port))
-        .filter(|entry| {
-            needle
-                .as_deref()
-                .is_none_or(|needle| entry.process.to_lowercase().contains(needle))
-        })
         .collect()
+}
+
+/// Keeps the entries whose process name, full command line or working directory contains
+/// `text`, ignoring case, or all of them when `text` is `None`.
+///
+/// Run it after [`crate::context::add_context`]: until then `command` and `cwd` are `-`
+/// and only the name can match. A `-` that stands for an unread value never matches.
+pub fn filter_by_process(ports: Vec<PortEntry>, text: Option<&str>) -> Vec<PortEntry> {
+    let Some(needle) = text.map(str::to_lowercase) else {
+        return ports;
+    };
+    ports
+        .into_iter()
+        .filter(|entry| matches_process(entry, &needle))
+        .collect()
+}
+
+/// Whether the name, command or folder of `entry` contains `needle`, which is lowercase.
+fn matches_process(entry: &PortEntry, needle: &str) -> bool {
+    let contains = |value: &str| value.to_lowercase().contains(needle);
+    contains(&entry.process)
+        || [&entry.command, &entry.cwd]
+            .into_iter()
+            .any(|value| value != UNKNOWN && contains(value))
 }
 
 fn scan_lsof() -> Result<Vec<PortEntry>> {
@@ -518,22 +535,80 @@ LISTEN 0      128       0.0.0.0:22       0.0.0.0:*
     }
 
     #[test]
-    fn filters_by_port_and_process_name_ignoring_case() {
+    fn filters_by_port() {
         let ports = vec![
             entry(Protocol::Tcp, "0.0.0.0", 3000, 1, "node", "dev"),
-            entry(Protocol::Tcp, "0.0.0.0", 3000, 2, "postgres", "dev"),
-            entry(Protocol::Tcp, "0.0.0.0", 8080, 3, "node", "dev"),
+            entry(Protocol::Tcp, "0.0.0.0", 8080, 2, "node", "dev"),
         ];
 
         assert_eq!(
-            filter(ports.clone(), Some(3000), Some("NODE")),
+            filter_by_port(ports.clone(), Some(3000)),
             vec![ports[0].clone()]
         );
+        assert!(filter_by_port(ports.clone(), Some(5432)).is_empty());
+        assert_eq!(filter_by_port(ports.clone(), None), ports);
+    }
+
+    /// A `node` that is really Next.js, a Postgres in a data folder, and a process whose
+    /// command and folder could not be read.
+    fn processes_with_context() -> Vec<PortEntry> {
+        let mut next = entry(Protocol::Tcp, "0.0.0.0", 3000, 1, "node", "dev");
+        next.command = "next-server (v16.4.2)".to_owned();
+        next.cwd = "/Users/dev/Developer/Shop-Web".to_owned();
+        let mut postgres = entry(Protocol::Tcp, "127.0.0.1", 5432, 2, "postgres", "dev");
+        postgres.command =
+            "/opt/homebrew/bin/postgres -D /opt/homebrew/var/postgresql@17".to_owned();
+        postgres.cwd = "/opt/homebrew/var/postgresql@17".to_owned();
+        let unread = entry(Protocol::Tcp, "0.0.0.0", 8080, 3, "nginx", "root");
+        vec![next, postgres, unread]
+    }
+
+    fn pids_matching(text: &str) -> Vec<u32> {
+        filter_by_process(processes_with_context(), Some(text))
+            .iter()
+            .map(|entry| entry.pid)
+            .collect()
+    }
+
+    #[test]
+    fn process_filter_matches_the_name_ignoring_case() {
+        assert_eq!(pids_matching("NODE"), vec![1]);
+        assert_eq!(pids_matching("gres"), vec![2]);
+        assert_eq!(pids_matching("NginX"), vec![3]);
         assert_eq!(
-            filter(ports.clone(), None, Some("gres")),
-            vec![ports[1].clone()]
+            filter_by_process(processes_with_context(), None),
+            processes_with_context()
         );
-        assert_eq!(filter(ports.clone(), None, None), ports);
+    }
+
+    #[test]
+    fn process_filter_matches_the_full_command_ignoring_case() {
+        // `lsof` names it `node`; only the command line says it is Next.js.
+        assert_eq!(pids_matching("next"), vec![1]);
+        assert_eq!(pids_matching("Next-Server"), vec![1]);
+        assert_eq!(pids_matching("homebrew/bin"), vec![2]);
+    }
+
+    #[test]
+    fn process_filter_matches_the_folder_ignoring_case() {
+        assert_eq!(pids_matching("shop-web"), vec![1]);
+        assert_eq!(pids_matching("developer/SHOP"), vec![1]);
+        assert_eq!(pids_matching("postgresql@17"), vec![2]);
+    }
+
+    #[test]
+    fn unread_command_and_folder_never_match() {
+        // Processes 1 and 2 have a `-` in their command. Process 3's command and folder
+        // were not read and show as `-`, which must not count.
+        assert_eq!(pids_matching("-"), vec![1, 2]);
+        assert!(pids_matching("no-such-text").is_empty());
+    }
+
+    #[test]
+    fn port_and_process_filters_combine() {
+        let ports = filter_by_port(processes_with_context(), Some(3000));
+        assert_eq!(filter_by_process(ports.clone(), Some("next")), ports);
+        assert!(filter_by_process(ports, Some("postgres")).is_empty());
     }
 
     #[test]
