@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 
-use crate::display::{Theme, paint, paint_prompt, printable, start_spinner};
+use crate::display::{Theme, in_folder, paint, paint_prompt, printable, start_spinner};
 use crate::ports::PortEntry;
 use crate::safety::{self, Label, Level};
 
@@ -17,6 +17,8 @@ use crate::safety::{self, Label, Level};
 const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 /// How often to check whether the process has exited while waiting.
 const EXIT_POLL: Duration = Duration::from_millis(100);
+/// Folders in messages are shown whole, however long.
+const FULL_FOLDER: usize = usize::MAX;
 
 /// Why `--kill` will not act on a port.
 #[derive(Debug, PartialEq, Eq)]
@@ -76,11 +78,12 @@ pub fn direct_kill(
         }
         Err(Refusal::Protected { target, label }) => {
             anstream::eprintln!(
-                "\n  {} Refusing to kill protected {} process {} (PID {}) on {}",
+                "\n  {} Refusing to kill protected {} process {} (PID {}){} on {}",
                 paint(theme.danger, "✗"),
                 label.as_str(),
                 paint(theme.process, printable(&target.process)),
                 paint(theme.pid, target.pid),
+                paint(theme.folder, in_folder(&target.cwd, FULL_FOLDER)),
                 paint(theme.port, format!(":{}", target.port)),
             );
             let reason = printable(&label.reason(&target.process));
@@ -163,10 +166,11 @@ fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
 
 fn print_kill_success(target: &PortEntry, theme: &Theme) {
     anstream::println!(
-        "\n  {} Killed {} (PID {}) on port {}\n",
+        "\n  {} Killed {} (PID {}){} on port {}\n",
         paint(theme.accent, "✓"),
         paint(theme.process, printable(&target.process)),
         paint(theme.pid, target.pid),
+        paint(theme.folder, in_folder(&target.cwd, FULL_FOLDER)),
         paint(theme.port, format!(":{}", target.port)),
     );
 }
@@ -186,10 +190,11 @@ fn confirm_force_kill(theme: &Theme) -> bool {
 
 fn print_kill_error(target: &PortEntry, reason: &str, theme: &Theme) {
     anstream::eprintln!(
-        "\n  {} Failed to kill {} (PID {}) on port {}",
+        "\n  {} Failed to kill {} (PID {}){} on port {}",
         paint(theme.danger, "✗"),
         paint(theme.process, printable(&target.process)),
         paint(theme.pid, target.pid),
+        paint(theme.folder, in_folder(&target.cwd, FULL_FOLDER)),
         paint(theme.port, format!(":{}", target.port)),
     );
     anstream::eprintln!("    {}\n", paint(theme.muted, reason));
@@ -247,7 +252,7 @@ fn is_running(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::{Protocol, State};
+    use crate::ports::{Protocol, State, UNKNOWN};
 
     fn entry(port: u16, pid: u32, process: &str) -> PortEntry {
         PortEntry {
@@ -258,6 +263,8 @@ mod tests {
             process: process.to_owned(),
             user: "dev".to_owned(),
             state: State::Listen,
+            command: UNKNOWN.to_owned(),
+            cwd: UNKNOWN.to_owned(),
         }
     }
 

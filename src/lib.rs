@@ -3,6 +3,7 @@
 //! `main.rs` parses arguments with [`cli::parse`] and passes them to [`run`].
 
 pub mod cli;
+pub mod context;
 pub mod display;
 pub mod interactive;
 pub mod kill;
@@ -25,13 +26,17 @@ pub fn run(cli: &Cli) -> ExitCode {
 
     loop {
         let spinner = (!cli.json).then(|| start_spinner("Scanning ports...".to_owned()));
-        let scanned = ports::listening_ports();
+        let scanned = ports::listening_ports().map(|ports| {
+            let mut ports = ports::filter(ports, cli.port, cli.process.as_deref());
+            context::add_context(&mut ports);
+            ports
+        });
         if let Some(spinner) = &spinner {
             spinner.finish_and_clear();
         }
 
         let ports = match scanned {
-            Ok(ports) => ports::filter(ports, cli.port, cli.process.as_deref()),
+            Ok(ports) => ports,
             Err(err) if cli.json => {
                 anstream::eprintln!("{err:#}");
                 return ExitCode::FAILURE;
@@ -53,6 +58,7 @@ pub fn run(cli: &Cli) -> ExitCode {
             text.push_str(&display::render_ports(
                 &ports,
                 display::stdout_columns(),
+                display::home_dir().as_deref(),
                 &theme,
             ));
             text

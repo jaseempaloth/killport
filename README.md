@@ -23,15 +23,20 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 
 ┌──────┬──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┐
 │ #    │ PORT     │ PID      │ PROCESS              │ USER         │ ADDRESS            │ PROTO  │ TYPE     │
-├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
+│      │ FOLDER                                                                                             │
+├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
 │ 1    │ :3000    │ 42019    │ node                 │ dev          │ 127.0.0.1          │ TCP    │ dev      │
-├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
+│      │ ~/Developer/shop-web                                                                               │
+├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
 │ 2    │ :5000    │ 604      │ ControlCe            │ dev          │ 0.0.0.0            │ TCP    │ system   │
-├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
+│      │ /                                                                                                  │
+├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
 │ 3    │ :5432    │ 789      │ postgres             │ postgres     │ 0.0.0.0            │ TCP    │ check    │
-├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
+│      │ -                                                                                                  │
+├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
 │ 4    │ :8080    │ 12911    │ java                 │ dev          │ 0.0.0.0            │ TCP    │ dev      │
-└──────┴──────────┴──────────┴──────────────────────┴──────────────┴────────────────────┴────────┴──────────┘
+│      │ ~/Developer/orders-api                                                                             │
+└──────┴────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
   ℹ system/priv are protected · app/check means review before killing · 4 ports listening
 
@@ -44,6 +49,7 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 ## Features
 
 - **Every listening TCP port in one table:** port, PID, process, user, address, protocol and a safety label. Narrow terminals get a compact view.
+- **Which project is it?** Under each row is the folder the process runs in, so two `node` servers are easy to tell apart. `--json` adds the full command line.
 - **Safety labels:** each process is marked `dev`, `app`, `check`, `system` or `priv`, so a dev server is easy to tell apart from a system service.
 - **Interactive menu:** pick a row, confirm, and killport stops it. Anything that isn't a known dev server asks a second time.
 - **Scriptable:** `--kill <port>` kills without a menu, `--json` prints machine-readable output, and exit codes tell scripts what happened.
@@ -80,7 +86,7 @@ cargo install --path .
 ### Requirements
 
 - macOS or Linux
-- `lsof` (built into macOS). On Linux, `ss` or `netstat` is used when `lsof` is missing or sees nothing.
+- `lsof` and `ps` (built into macOS). On Linux, `ss` or `netstat` is used when `lsof` is missing or sees nothing, and command lines and folders are read from `/proc`.
 
 ## Quick start
 
@@ -107,7 +113,7 @@ killport --json | jq '.[].port'
 
 Run `killport` in a terminal. After the table comes a menu:
 
-1. **Kill a port:** type the row number, then confirm. Processes not labelled `dev` ask for a second confirmation with the reason.
+1. **Kill a port:** type the row number, then confirm. The question names the process, its folder and the port, such as `Kill node (PID 42019) in ~/Developer/shop-web on port :3000?`. Processes not labelled `dev` ask for a second confirmation with the reason.
 2. **Rescan:** clears the screen and scans again.
 3. **Exit:** the default. Esc and Ctrl-C also leave the menu.
 
@@ -120,6 +126,10 @@ killport --kill 3000
 ```
 
 killport sends SIGTERM to the process listening on port 3000. It then checks every 100 ms, for up to 3 seconds, whether the process has exited. If it is still running, killport asks whether to send SIGKILL; outside a terminal it tells you to re-run with `--force`.
+
+```
+  ✓ Killed node (PID 42019) in ~/Developer/shop-web on port :3000
+```
 
 ```bash
 killport --kill 3000 --force
@@ -150,10 +160,14 @@ killport --json
     "pid": 42019,
     "process": "node",
     "user": "dev",
-    "state": "LISTEN"
+    "state": "LISTEN",
+    "command": "next-server (v16.4.2)",
+    "cwd": "/Users/dev/Developer/shop-web"
   }
 ]
 ```
+
+`command` is the full command line, which `process` cuts to 9 characters, and `cwd` is the folder the process runs in, as a full path. Either one is `-` when killport can't read it: the process belongs to another user (try `sudo`) or exited during the scan. The first seven keys are the same as in v1.0.0.
 
 `--port` and `--process` filter the JSON too. `--json` can't be combined with `--kill`.
 
@@ -211,6 +225,15 @@ lsof -iTCP -sTCP:LISTEN -P -n
 
 The output is parsed, de-duplicated (a process listening on both IPv4 and IPv6 shows once), and sorted by port, then PID. On Linux, if `lsof` is missing or finds nothing, killport runs `netstat -tlnp`, then `ss -Htlnp`.
 
+Then it reads the full command line and working directory of the processes it found. On macOS it runs these two at the same time, each once for all the PIDs:
+
+```
+ps -ww -o pid= -o command= -p <pid,pid,...>
+lsof -a -d cwd -Fpn -p <pid,pid,...>
+```
+
+On Linux it reads `/proc/<pid>/cmdline` and `/proc/<pid>/cwd` instead. A value it can't read shows as `-`; it never stops the scan.
+
 ### Kill flow
 
 ```
@@ -227,6 +250,7 @@ killport is a local, read-then-act tool.
 | Action | What runs | Scope |
 |--------|-----------|-------|
 | Scan ports | `lsof` (or `netstat`/`ss` on Linux) with fixed arguments, without a shell | Read-only |
+| Read command lines and folders | `ps` and `lsof` with fixed arguments and the scanned PIDs, without a shell (`/proc` on Linux) | Read-only |
 | Kill a process | the `kill` system call with SIGTERM or SIGKILL | Only after confirmation in the menu, or when you pass `--kill` |
 | Check if a process is alive | the `kill` system call with signal 0 | Read-only |
 
@@ -234,9 +258,9 @@ killport is a local, read-then-act tool.
 - **No network:** no telemetry, no analytics, no update checks.
 - **No files:** no config files, logs or temp files.
 - **Nothing left running:** it runs, shows results and exits.
-- **No secrets:** it reads no credentials. The environment variables it looks at are terminal and colour settings, such as `NO_COLOR`, `CLICOLOR`, `COLORTERM` and `TERM`.
+- **No secrets:** it reads no credentials. The environment variables it looks at are terminal and colour settings, such as `NO_COLOR`, `CLICOLOR`, `COLORTERM` and `TERM`, and `HOME` to show folders as `~`. Command lines can hold secrets passed as arguments (`--token=...`), as anyone running `ps` can see; killport prints them only in `--json`, never in the table.
 - **Never a process group:** it only signals single positive PIDs, never 0 or a negative number, which `kill` would apply to whole process groups.
-- **Names can't take over your terminal:** process, user and address names come from other programs, so control characters in them are shown as `?`.
+- **Names can't take over your terminal:** process, user, address, command and folder names come from other programs, so control characters in them are shown as `?`.
 
 killport's own code contains no `unsafe` Rust. It can only kill processes your user may signal; anything else needs `sudo`.
 
@@ -264,7 +288,11 @@ That's macOS **Control Center**, which uses ports 5000 and 7000 for AirPlay Rece
 
 ### Process names are cut short
 
-`lsof` shortens command names to about 9 characters (`language_` instead of `language_server`). The PID is always exact; `ps -p <PID> -o comm=` shows the full name.
+`lsof` shortens command names to about 9 characters (`language_` instead of `language_server`, `python3.1` instead of `python3.14`), and many dev servers run as plain `node` or `python3`. The folder under each row shows which project a process belongs to, and `killport --json` has the full command line in `command`: a `node` on port 3000 may turn out to be `next-server (v16.4.2)`.
+
+### The folder shows `-`
+
+killport can't read the working directory of another user's process, or of one that exited during the scan. Run `sudo killport` to see other users' folders.
 
 ### Windows
 
@@ -291,6 +319,12 @@ if [ "$(killport --json --port 3000 | jq length)" -gt 0 ]; then
   echo "Port 3000 is taken"
   killport --kill 3000
 fi
+```
+
+Which project is using port 3000?
+
+```bash
+killport --json --port 3000 | jq -r '.[].cwd'
 ```
 
 Count listening ports:

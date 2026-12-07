@@ -9,7 +9,7 @@ use std::time::Duration;
 use anstyle::{Ansi256Color, AnsiColor, Color, RgbColor, Style};
 use indicatif::{ProgressBar, ProgressStyle};
 
-use crate::ports::PortEntry;
+use crate::ports::{PortEntry, UNKNOWN};
 use crate::safety::{self, Level};
 
 /// A spinner with `message` on stderr until `finish_and_clear` is called.
@@ -42,6 +42,10 @@ const HEADERS: [&str; 8] = [
 
 const COMPACT_PROCESS_WIDTH: usize = 14;
 const COMPACT_USER_WIDTH: usize = 10;
+/// The compact view's folder line: 4 spaces of indent, then up to 52 characters, as wide
+/// as the line above it.
+const COMPACT_FOLDER_INDENT: usize = 4;
+const COMPACT_FOLDER_WIDTH: usize = 52;
 
 /// The styles used for each part of the output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +61,7 @@ pub struct Theme {
     pub pid: Style,
     pub process: Style,
     pub user: Style,
+    pub folder: Style,
     pub header: Style,
     pub banner_name: Style,
     pub border: Style,
@@ -86,6 +91,7 @@ impl Theme {
             pid: rgb(0xC084FC),
             process: rgb(0xF9A8D4),
             user: rgb(0x67E8F9),
+            folder: Style::new(),
             header: rgb(0xA78BFA).bold().underline(),
             banner_name: rgb(0xC084FC).bold(),
             border: Style::new().fg_color(Some(Color::Ansi(AnsiColor::BrightBlack))),
@@ -144,6 +150,11 @@ pub fn paint_prompt(style: Style, text: impl Display) -> String {
     }
 }
 
+/// `$HOME`, for showing folders under it with `~`.
+pub fn home_dir() -> Option<String> {
+    std::env::var("HOME").ok()
+}
+
 /// The width of stdout, or 100 when stdout is not a terminal.
 pub fn stdout_columns() -> usize {
     terminal_size::terminal_size_of(std::io::stdout())
@@ -185,7 +196,13 @@ pub fn render_banner(theme: &Theme) -> String {
 }
 
 /// The port table, the compact view for narrow terminals, or the "no ports" line.
-pub fn render_ports(ports: &[PortEntry], columns: usize, theme: &Theme) -> String {
+/// Folders under `home` are shown with `~`.
+pub fn render_ports(
+    ports: &[PortEntry],
+    columns: usize,
+    home: Option<&str>,
+    theme: &Theme,
+) -> String {
     if ports.is_empty() {
         return format!(
             "  {} {} Your machine is quiet.\n\n",
@@ -194,8 +211,8 @@ pub fn render_ports(ports: &[PortEntry], columns: usize, theme: &Theme) -> Strin
         );
     }
     match layout_for(columns) {
-        Layout::Compact => render_compact(ports, theme),
-        Layout::Table(widths) => render_table(ports, &widths, theme),
+        Layout::Compact => render_compact(ports, home, theme),
+        Layout::Table(widths) => render_table(ports, &widths, home, theme),
     }
 }
 
@@ -207,16 +224,31 @@ pub fn render_json(ports: &[PortEntry]) -> String {
     json
 }
 
-fn render_table(ports: &[PortEntry], widths: &[usize; 8], theme: &Theme) -> String {
-    let rule = |left: &str, middle: &str, right: &str| {
-        let segments: Vec<String> = widths.iter().map(|&width| "─".repeat(width)).collect();
-        paint(
-            theme.border,
-            format!("{left}{}{right}", segments.join(middle)),
-        )
+/// The table. Under each row, a line spanning every column but `#` shows the folder;
+/// the header has a `FOLDER` line to match. The table stays as wide as without it.
+fn render_table(
+    ports: &[PortEntry],
+    widths: &[usize; 8],
+    home: Option<&str>,
+    theme: &Theme,
+) -> String {
+    // A horizontal line, with `first` where it meets the bar after `#` and `rest` where
+    // it meets the other bars. Folder lines have no bars after the first.
+    let rule = |left: &str, first: &str, rest: &str, right: &str| {
+        let mut line = left.to_owned();
+        for (index, &width) in widths.iter().enumerate() {
+            match index {
+                0 => {}
+                1 => line.push_str(first),
+                _ => line.push_str(rest),
+            }
+            line.push_str(&"─".repeat(width));
+        }
+        line.push_str(right);
+        paint(theme.border, line)
     };
+    let bar = paint(theme.border, "│");
     let row = |cells: [(String, Style); 8]| {
-        let bar = paint(theme.border, "│");
         let cells: Vec<String> = cells
             .iter()
             .zip(widths)
@@ -224,14 +256,25 @@ fn render_table(ports: &[PortEntry], widths: &[usize; 8], theme: &Theme) -> Stri
             .collect();
         format!("{bar}{}{bar}", cells.join(&bar))
     };
+    // The folder spans the columns after `#` and the bars between them.
+    let folder_width = widths[1..].iter().sum::<usize>() + widths.len() - 2;
+    let folder_line = |text: &str, style: Style| {
+        let text = truncate_start(text, folder_width.saturating_sub(2));
+        format!(
+            "{bar}{}{bar}{}{bar}",
+            cell("", widths[0], theme.muted),
+            cell(&text, folder_width, style),
+        )
+    };
 
     let mut lines = vec![
-        rule("┌", "┬", "┐"),
+        rule("┌", "┬", "┬", "┐"),
         row(HEADERS.map(|header| (header.to_owned(), theme.header))),
+        folder_line("FOLDER", theme.header),
     ];
     for (index, entry) in ports.iter().enumerate() {
         let label = safety::classify(entry.port, &entry.process);
-        lines.push(rule("├", "┼", "┤"));
+        lines.push(rule("├", "┼", "┬", "┤"));
         lines.push(row([
             ((index + 1).to_string(), theme.muted),
             (format!(":{}", entry.port), theme.port_for(entry.port)),
@@ -242,8 +285,9 @@ fn render_table(ports: &[PortEntry], widths: &[usize; 8], theme: &Theme) -> Stri
             (entry.protocol.as_str().to_owned(), theme.muted),
             (label.as_str().to_owned(), theme.level(label.level())),
         ]));
+        lines.push(folder_line(&folder(&entry.cwd, home), theme.folder));
     }
-    lines.push(rule("└", "┴", "┘"));
+    lines.push(rule("└", "┴", "─", "┘"));
 
     format!(
         "{}\n\n  {} {} are protected · {} means review before killing · {}\n\n",
@@ -255,13 +299,14 @@ fn render_table(ports: &[PortEntry], widths: &[usize; 8], theme: &Theme) -> Stri
     )
 }
 
-fn render_compact(ports: &[PortEntry], theme: &Theme) -> String {
+/// One line per port, then an indented line with its folder.
+fn render_compact(ports: &[PortEntry], home: Option<&str>, theme: &Theme) -> String {
     let lines: Vec<String> = ports
         .iter()
         .enumerate()
         .map(|(index, entry)| {
             let label = safety::classify(entry.port, &entry.process);
-            [
+            let line = [
                 paint(theme.muted, format!("{:>2}", index + 1)),
                 paint(
                     theme.port_for(entry.port),
@@ -284,7 +329,13 @@ fn render_compact(ports: &[PortEntry], theme: &Theme) -> String {
                 ),
                 paint(theme.level(label.level()), label.as_str()),
             ]
-            .join("  ")
+            .join("  ");
+            let shown = truncate_start(&folder(&entry.cwd, home), COMPACT_FOLDER_WIDTH);
+            format!(
+                "{line}\n{}{}",
+                " ".repeat(COMPACT_FOLDER_INDENT),
+                paint(theme.folder, shown)
+            )
         })
         .collect();
 
@@ -306,9 +357,50 @@ fn cell(text: &str, width: usize, style: Style) -> String {
     format!(" {}{} ", paint(style, &text), " ".repeat(padding))
 }
 
-/// Shows control characters as `?`. Process, user and address names come from other
-/// processes, and a name holding an escape sequence could otherwise change the terminal
-/// (its title, colours or contents). Use it wherever a scanned name is printed.
+/// A process's working directory ready to print: under `home` it starts with `~`, and
+/// control characters are shown as `?`. `-` when unknown.
+pub fn folder(cwd: &str, home: Option<&str>) -> String {
+    printable(&shorten_home(cwd, home))
+}
+
+/// The folder for a sentence about a process, such as ` in ~/Developer/app`, cut from
+/// the start to at most `max` characters. Empty when the folder is unknown.
+pub fn in_folder(cwd: &str, max: usize) -> String {
+    if cwd == UNKNOWN {
+        return String::new();
+    }
+    format!(
+        " in {}",
+        truncate_start(&folder(cwd, home_dir().as_deref()), max)
+    )
+}
+
+/// Shows `path` under the home folder `home` as `~/...`. Only whole folder names match,
+/// so `/Users/devops` is not shortened for the home `/Users/dev`. A home of `/` or an
+/// empty one shortens nothing.
+pub fn shorten_home(path: &str, home: Option<&str>) -> String {
+    let Some(home) = home
+        .map(|home| home.trim_end_matches('/'))
+        .filter(|home| !home.is_empty())
+    else {
+        return path.to_owned();
+    };
+    if path == home {
+        return "~".to_owned();
+    }
+    match path
+        .strip_prefix(home)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(rest) => format!("~/{rest}"),
+        None => path.to_owned(),
+    }
+}
+
+/// Shows control characters as `?`. Process, user, address, command and folder names
+/// come from other processes, and a name holding an escape sequence could otherwise
+/// change the terminal (its title, colours or contents). Use it wherever a scanned name
+/// is printed.
 pub fn printable(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { '?' } else { c })
@@ -322,6 +414,18 @@ fn truncate(text: &str, max: usize) -> String {
     }
     let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
     cut.push('…');
+    cut
+}
+
+/// Cuts `text` to at most `max` characters by dropping its start, beginning with `…`
+/// when it was cut. For folders, whose last part names the project.
+pub fn truncate_start(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let mut cut = "…".to_owned();
+    cut.extend(text.chars().skip(count - max.saturating_sub(1)));
     cut
 }
 
@@ -345,20 +449,37 @@ mod tests {
     use super::*;
     use crate::ports::{Protocol, State};
 
-    /// Expected output in these tests was produced by killport v1.0.0 (the JavaScript version).
+    /// The home folder the sample folders are under.
+    const HOME: Option<&str> = Some("/Users/dev");
+
+    /// The fixtures keep the columns, widths and text of killport v1.0.0 (the JavaScript
+    /// version), and add a folder line under each row. The folders cover a system
+    /// service's `/`, a project under the home folder, one that can't be read, and one
+    /// too long for any layout.
     fn sample_ports() -> Vec<PortEntry> {
-        let entry = |port, pid, process: &str, user: &str, address: &str, protocol| PortEntry {
-            protocol,
-            local_address: address.to_owned(),
-            port,
-            pid,
-            process: process.to_owned(),
-            user: user.to_owned(),
-            state: State::Listen,
-        };
+        let entry =
+            |port, pid, process: &str, user: &str, address: &str, protocol, cwd: &str| PortEntry {
+                protocol,
+                local_address: address.to_owned(),
+                port,
+                pid,
+                process: process.to_owned(),
+                user: user.to_owned(),
+                state: State::Listen,
+                command: format!("{process} --serve"),
+                cwd: cwd.to_owned(),
+            };
         vec![
-            entry(80, 1, "nginx", "root", "0.0.0.0", Protocol::Tcp),
-            entry(3000, 12345, "node", "dev", "127.0.0.1", Protocol::Tcp),
+            entry(80, 1, "nginx", "root", "0.0.0.0", Protocol::Tcp, "/"),
+            entry(
+                3000,
+                12345,
+                "node",
+                "dev",
+                "127.0.0.1",
+                Protocol::Tcp,
+                "/Users/dev/Developer/app",
+            ),
             entry(
                 5000,
                 916,
@@ -366,6 +487,7 @@ mod tests {
                 "jaseempaloth",
                 "0.0.0.0",
                 Protocol::Tcp6,
+                UNKNOWN,
             ),
             entry(
                 54764,
@@ -374,6 +496,7 @@ mod tests {
                 "a_very_long_user_name",
                 "fe80::1234:5678:9abc:def0",
                 Protocol::Tcp6,
+                "/Users/dev/Library/Application Support/Code/User/workspaceStorage/0123456789abcdef0123456789abcdef/language-server",
             ),
         ]
     }
@@ -396,8 +519,8 @@ mod tests {
     }
 
     #[test]
-    fn compact_view_matches_v1() {
-        let output = render_ports(&sample_ports(), 60, &Theme::new(true));
+    fn compact_view_matches_fixture() {
+        let output = render_ports(&sample_ports(), 60, HOME, &Theme::new(true));
         assert_eq!(
             plain(&output),
             include_str!("../tests/fixtures/ports-60.txt")
@@ -405,8 +528,8 @@ mod tests {
     }
 
     #[test]
-    fn medium_table_matches_v1() {
-        let output = render_ports(&sample_ports(), 96, &Theme::new(true));
+    fn medium_table_matches_fixture() {
+        let output = render_ports(&sample_ports(), 96, HOME, &Theme::new(true));
         assert_eq!(
             plain(&output),
             include_str!("../tests/fixtures/ports-96.txt")
@@ -414,8 +537,8 @@ mod tests {
     }
 
     #[test]
-    fn full_table_matches_v1() {
-        let output = render_ports(&sample_ports(), 120, &Theme::new(true));
+    fn full_table_matches_fixture() {
+        let output = render_ports(&sample_ports(), 120, HOME, &Theme::new(true));
         assert_eq!(
             plain(&output),
             include_str!("../tests/fixtures/ports-120.txt")
@@ -424,7 +547,7 @@ mod tests {
 
     #[test]
     fn empty_list_matches_v1() {
-        let output = render_ports(&[], 96, &Theme::new(true));
+        let output = render_ports(&[], 96, HOME, &Theme::new(true));
         assert_eq!(
             plain(&output),
             include_str!("../tests/fixtures/ports-empty.txt")
@@ -484,7 +607,7 @@ mod tests {
 
     #[test]
     fn rendered_output_carries_colour_codes() {
-        let output = render_ports(&sample_ports(), 96, &Theme::new(true));
+        let output = render_ports(&sample_ports(), 96, HOME, &Theme::new(true));
         assert!(output.contains("\u{1b}["));
         assert_ne!(output, plain(&output));
     }
@@ -504,9 +627,10 @@ mod tests {
         ports[1].process = "evil\u{1b}]0;pwned\u{7}".to_owned();
         ports[1].user = "u\u{9b}2J".to_owned();
         ports[1].local_address = "127.0.0.1\r".to_owned();
+        ports[2].cwd = "/tmp/\u{1b}]0;folder\u{7}".to_owned();
 
         for columns in [60, 96, 120] {
-            let output = render_ports(&ports, columns, &Theme::new(true));
+            let output = render_ports(&ports, columns, HOME, &Theme::new(true));
             for control in ['\u{7}', '\u{9b}', '\r'] {
                 assert!(!output.contains(control), "{columns} columns: {control:?}");
             }
@@ -518,16 +642,50 @@ mod tests {
                 plain(&output).contains("evil?]0;pwned?"),
                 "{columns} columns"
             );
+            assert!(
+                plain(&output).contains("/tmp/?]0;folder?"),
+                "{columns} columns"
+            );
         }
     }
 
     #[test]
-    fn json_matches_v1_format() {
+    fn json_keeps_the_v1_format_and_key_order_then_adds_command_and_cwd() {
         let ports = &sample_ports()[1..2];
         assert_eq!(
             render_json(ports),
-            "[\n  {\n    \"protocol\": \"TCP\",\n    \"localAddress\": \"127.0.0.1\",\n    \"port\": 3000,\n    \"pid\": 12345,\n    \"process\": \"node\",\n    \"user\": \"dev\",\n    \"state\": \"LISTEN\"\n  }\n]\n"
+            "[\n  {\n    \"protocol\": \"TCP\",\n    \"localAddress\": \"127.0.0.1\",\n    \"port\": 3000,\n    \"pid\": 12345,\n    \"process\": \"node\",\n    \"user\": \"dev\",\n    \"state\": \"LISTEN\",\n    \"command\": \"node --serve\",\n    \"cwd\": \"/Users/dev/Developer/app\"\n  }\n]\n"
         );
         assert_eq!(render_json(&[]), "[]\n");
+    }
+
+    #[test]
+    fn folders_under_home_start_with_a_tilde() {
+        assert_eq!(shorten_home("/Users/dev", HOME), "~");
+        assert_eq!(shorten_home("/Users/dev/app", HOME), "~/app");
+        assert_eq!(shorten_home("/Users/dev/app", Some("/Users/dev/")), "~/app");
+        assert_eq!(shorten_home("/Users/devops/app", HOME), "/Users/devops/app");
+        assert_eq!(shorten_home("/srv/app", HOME), "/srv/app");
+        assert_eq!(shorten_home("/srv/app", None), "/srv/app");
+        assert_eq!(shorten_home("/srv/app", Some("/")), "/srv/app");
+        assert_eq!(shorten_home("/srv/app", Some("")), "/srv/app");
+        assert_eq!(shorten_home("-", HOME), "-");
+    }
+
+    #[test]
+    fn truncate_start_keeps_the_end() {
+        assert_eq!(truncate_start("~/app", 10), "~/app");
+        assert_eq!(truncate_start("~/Developer/app", 10), "…loper/app");
+        assert_eq!(truncate_start("abcdef", 6), "abcdef");
+        assert_eq!(truncate_start("abcdefg", 6), "…cdefg");
+        assert_eq!(truncate_start("~/app", usize::MAX), "~/app");
+    }
+
+    #[test]
+    fn sentences_name_the_folder_only_when_known() {
+        assert_eq!(in_folder(UNKNOWN, 40), "");
+        assert_eq!(in_folder("/srv/app", 40), " in /srv/app");
+        assert_eq!(in_folder("/srv/a/very/long/path", 10), " in …long/path");
+        assert_eq!(in_folder("/srv/\u{1b}[2J", 40), " in /srv/?[2J");
     }
 }

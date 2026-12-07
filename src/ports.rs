@@ -12,6 +12,10 @@ use serde::Serialize;
 /// How long `lsof`, `netstat` or `ss` may run before it is stopped.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Shown for a value that could not be read: the user of a socket found by `netstat` or
+/// `ss`, or the command or folder of a process that exited or belongs to another user.
+pub const UNKNOWN: &str = "-";
+
 /// One process listening on one TCP port. Serializes to the JSON shape of `--json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +27,12 @@ pub struct PortEntry {
     pub process: String,
     pub user: String,
     pub state: State,
+    /// The full command line, which `lsof` cuts to 9 characters in `process`. Filled in
+    /// by [`crate::context::add_context`]; `-` until then or when it can't be read.
+    pub command: String,
+    /// The working directory: usually the project folder of a dev server. Filled in by
+    /// [`crate::context::add_context`]; `-` until then or when it can't be read.
+    pub cwd: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -112,8 +122,16 @@ fn run_successfully(program: &str, args: &[&str]) -> Result<String> {
 /// Runs a program with no input and returns its exit status and stdout.
 /// Stops it after [`COMMAND_TIMEOUT`].
 fn run(program: &str, args: &[&str]) -> Result<(ExitStatus, String)> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut command = Command::new(program);
+    command.args(args);
+    run_command(command, COMMAND_TIMEOUT)
+}
+
+/// Runs `command` with no input and returns its exit status and stdout.
+/// Stops it after `timeout`.
+pub(crate) fn run_command(mut command: Command, timeout: Duration) -> Result<(ExitStatus, String)> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -127,7 +145,7 @@ fn run(program: &str, args: &[&str]) -> Result<(ExitStatus, String)> {
         stdout.read_to_end(&mut bytes).map(|_| bytes)
     });
 
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -138,7 +156,7 @@ fn run(program: &str, args: &[&str]) -> Result<(ExitStatus, String)> {
             let _ = child.wait();
             bail!(
                 "{program} timed out after {} seconds",
-                COMMAND_TIMEOUT.as_secs()
+                timeout.as_secs_f32()
             );
         }
         thread::sleep(Duration::from_millis(10));
@@ -186,6 +204,8 @@ pub fn parse_lsof_output(output: &str) -> Vec<PortEntry> {
             process: parts[0].to_owned(),
             user: parts[2].to_owned(),
             state: State::Listen,
+            command: UNKNOWN.to_owned(),
+            cwd: UNKNOWN.to_owned(),
         });
     }
 
@@ -232,8 +252,10 @@ pub fn parse_netstat_output(output: &str) -> Vec<PortEntry> {
             port,
             pid,
             process: process.to_owned(),
-            user: "-".to_owned(),
+            user: UNKNOWN.to_owned(),
             state: State::Listen,
+            command: UNKNOWN.to_owned(),
+            cwd: UNKNOWN.to_owned(),
         });
     }
 
@@ -268,8 +290,10 @@ pub fn parse_ss_output(output: &str) -> Vec<PortEntry> {
             port,
             pid,
             process,
-            user: "-".to_owned(),
+            user: UNKNOWN.to_owned(),
             state: State::Listen,
+            command: UNKNOWN.to_owned(),
+            cwd: UNKNOWN.to_owned(),
         });
     }
 
@@ -352,6 +376,8 @@ mod tests {
             process: process.to_owned(),
             user: user.to_owned(),
             state: State::Listen,
+            command: UNKNOWN.to_owned(),
+            cwd: UNKNOWN.to_owned(),
         }
     }
 
@@ -511,9 +537,11 @@ LISTEN 0      128       0.0.0.0:22       0.0.0.0:*
     }
 
     #[test]
-    fn json_keys_and_values_match_v1() {
-        let json = serde_json::to_value(entry(Protocol::Tcp6, "::1", 5432, 999, "postgres", "dev"))
-            .expect("entry serializes");
+    fn json_has_the_v1_keys_then_command_and_cwd() {
+        let mut entry = entry(Protocol::Tcp6, "::1", 5432, 999, "postgres", "dev");
+        entry.command = "postgres -D /usr/local/var/postgres".to_owned();
+        entry.cwd = "/usr/local/var/postgres".to_owned();
+        let json = serde_json::to_value(entry).expect("entry serializes");
 
         assert_eq!(
             json,
@@ -525,7 +553,16 @@ LISTEN 0      128       0.0.0.0:22       0.0.0.0:*
                 "process": "postgres",
                 "user": "dev",
                 "state": "LISTEN",
+                "command": "postgres -D /usr/local/var/postgres",
+                "cwd": "/usr/local/var/postgres",
             })
         );
+    }
+
+    #[test]
+    fn scanned_entries_start_without_command_or_cwd() {
+        let output = "LISTEN 0 511 0.0.0.0:3000 0.0.0.0:* users:((\"node\",pid=12345,fd=22))";
+        let [entry] = parse_ss_output(output).try_into().expect("one entry");
+        assert_eq!((entry.command.as_str(), entry.cwd.as_str()), ("-", "-"));
     }
 }

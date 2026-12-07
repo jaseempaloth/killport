@@ -3,7 +3,7 @@
 use inquire::validator::Validation;
 use inquire::{Confirm, Select, Text};
 
-use crate::display::{Theme, paint, paint_prompt, printable};
+use crate::display::{Theme, in_folder, paint, paint_prompt, printable};
 use crate::kill::perform_kill;
 use crate::ports::PortEntry;
 use crate::safety::{self, Level};
@@ -20,6 +20,10 @@ pub enum Outcome {
 const KILL: &str = "Kill a port";
 const RESCAN: &str = "Rescan";
 const EXIT: &str = "Exit";
+
+/// The longest folder shown in a question. Longer ones are cut from the start, so the
+/// question stays on one line in most terminals.
+const PROMPT_FOLDER_WIDTH: usize = 40;
 
 /// Shows `Kill a port` / `Rescan` / `Exit` (the default) and carries out the choice.
 /// Esc or Ctrl-C at the menu counts as Exit.
@@ -64,9 +68,10 @@ fn kill_from_menu(ports: &[PortEntry], theme: &Theme) {
     let target = &ports[index];
 
     let question = format!(
-        "Kill {} (PID {}) on port {}?",
+        "Kill {} (PID {}){} on port {}?",
         paint_prompt(theme.process, printable(&target.process)),
         paint_prompt(theme.pid, target.pid),
+        paint_prompt(theme.folder, in_folder(&target.cwd, PROMPT_FOLDER_WIDTH)),
         paint_prompt(theme.port, format!(":{}", target.port)),
     );
     if !confirm(&question) {

@@ -1,4 +1,5 @@
-//! End-to-end checks of `--kill`. Each test starts its own listener and kills only that.
+//! End-to-end checks of `--kill`, and of the command and folder `--json` shows. Each test
+//! starts its own listener and kills only that.
 //!
 //! The listener is this test binary run again with [`HELPER_ENV`] set: the
 //! `listener_helper` test then binds a free port, prints it, and waits to be killed.
@@ -162,6 +163,20 @@ impl Drop for Listener {
     }
 }
 
+/// The listener's folder as killport shows it: the folder the tests run in, which the
+/// listener inherits, with the home folder as `~`.
+fn listener_folder() -> String {
+    killport::display::folder(&listener_cwd(), std::env::var("HOME").ok().as_deref())
+}
+
+fn listener_cwd() -> String {
+    std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .expect("current directory")
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// killport with stdin that is not a terminal, so it never prompts.
 fn killport() -> Command {
     let mut command = Command::cargo_bin("killport").expect("the killport binary is built");
@@ -179,11 +194,36 @@ fn kill_stops_the_listener_with_sigterm() {
         .success()
         .stdout(predicate::str::contains("Killed "))
         .stdout(predicate::str::contains(format!(
-            "(PID {}) on port :{}",
-            listener.pid, listener.port
+            "(PID {}) in {} on port :{}",
+            listener.pid,
+            listener_folder(),
+            listener.port
         )));
 
     assert_eq!(listener.wait_for_exit().signal(), Some(SIGTERM));
+}
+
+#[test]
+fn json_shows_the_listener_command_and_folder() {
+    let listener = Listener::start();
+
+    let output = killport()
+        .args(["--json", "--port", &listener.port.to_string()])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let entries: serde_json::Value = serde_json::from_slice(&output).expect("stdout is JSON");
+    let entry = &entries[0];
+
+    assert_eq!(entry["pid"], listener.pid);
+    let exe = std::env::current_exe().expect("test binary path");
+    let name = exe.file_name().expect("file name").to_string_lossy();
+    let command = entry["command"].as_str().expect("command is a string");
+    assert!(command.contains(&*name), "{command}");
+    assert!(command.contains("listener_helper"), "{command}");
+    assert_eq!(entry["cwd"], listener_cwd());
 }
 
 #[test]
