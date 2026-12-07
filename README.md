@@ -50,7 +50,8 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 
 - **Every listening TCP port in one table:** port, PID, process, user, address, protocol and a safety label. Narrow terminals get a compact view.
 - **Which project is it?** Under each row is the folder the process runs in, so two `node` servers are easy to tell apart. `--json` adds the full command line.
-- **Safety labels:** each process is marked `dev`, `app`, `check`, `system` or `priv`, so a dev server is easy to tell apart from a system service.
+- **Safety labels:** each process is marked `dev`, `app`, `check`, `docker`, `system` or `priv`, so a dev server is easy to tell apart from a system service.
+- **Docker-aware:** a port a container publishes shows the container's name, and killing it stops that container with `docker stop`, not Docker itself.
 - **Interactive menu:** pick a row, confirm, and killport stops it. Anything that isn't a known dev server asks a second time.
 - **Scriptable:** `--kill <port>` kills without a menu, `--json` prints machine-readable output, and exit codes tell scripts what happened.
 - **Gentle by default:** sends SIGTERM and waits up to 3 seconds for a clean shutdown before suggesting SIGKILL.
@@ -87,6 +88,7 @@ cargo install --path .
 
 - macOS or Linux
 - `lsof` and `ps` (built into macOS). On Linux, `ss` or `netstat` is used when `lsof` is missing or sees nothing, and command lines and folders are read from `/proc`.
+- Optional: the `docker` command, to name and stop the containers behind Docker ports.
 
 ## Quick start
 
@@ -106,6 +108,9 @@ killport --process shop-web
 # Kill whatever is on port 3000, no menu
 killport --kill 3000
 
+# Stop the Docker container that publishes port 5432
+killport --kill 5432
+
 # Pipe port data into another tool
 killport --json | jq '.[].port'
 ```
@@ -116,7 +121,7 @@ killport --json | jq '.[].port'
 
 Run `killport` in a terminal. After the table comes a menu:
 
-1. **Kill a port:** type the row number, then confirm. The question names the process, its folder and the port, such as `Kill node (PID 42019) in ~/Developer/shop-web on port :3000?`. Processes not labelled `dev` ask for a second confirmation with the reason.
+1. **Kill a port:** type the row number, then confirm. The question names the process, its folder and the port, such as `Kill node (PID 42019) in ~/Developer/shop-web on port :3000?`. Processes not labelled `dev` ask for a second confirmation with the reason. A `docker` row asks to stop its container instead.
 2. **Rescan:** clears the screen and scans again.
 3. **Exit:** the default. Esc and Ctrl-C also leave the menu.
 
@@ -148,6 +153,24 @@ Ports below 1024 and known macOS system services are protected. `--kill` refuses
 killport --kill 5000 --allow-protected
 ```
 
+### Docker containers
+
+When a container publishes a port, the process listening on your machine is Docker's port forwarder, not the container:
+
+- **Docker Desktop:** `com.docker.backend`, shown by `lsof` as `com.docke`. Killing it stops Docker Desktop and every container.
+- **Linux:** `docker-proxy`, one per published port. Killing it cuts the port off and leaves the container running.
+
+killport labels these ports `docker` and runs `docker ps` once per scan, only when such a port is found, to name the container behind each one. The table, the compact view and the menu show the container's name in the PROCESS column, and `--json` adds it as `container`. `--process` matches container names too.
+
+```bash
+killport --kill 5432          # docker stop <container>
+killport --kill 5432 --force  # docker kill <container>
+```
+
+`docker stop` lets the container shut down cleanly; Docker sends SIGKILL itself if it hasn't exited after its stop timeout (10 seconds unless the container sets another). killport waits up to 60 seconds for the answer.
+
+If `docker ps` names no container for a Docker port (the `docker` command is missing, the daemon is stopped, or the current Docker context points at another engine), killport refuses to kill it, even with `--allow-protected` or `--force`. Stop the container with `docker stop` yourself.
+
 ### JSON output
 
 ```bash
@@ -165,12 +188,27 @@ killport --json
     "user": "dev",
     "state": "LISTEN",
     "command": "next-server (v16.4.2)",
-    "cwd": "/Users/dev/Developer/shop-web"
+    "cwd": "/Users/dev/Developer/shop-web",
+    "container": null
+  },
+  {
+    "protocol": "TCP",
+    "localAddress": "127.0.0.1",
+    "port": 5432,
+    "pid": 11684,
+    "process": "com.docke",
+    "user": "dev",
+    "state": "LISTEN",
+    "command": "/Applications/Docker.app/Contents/MacOS/com.docker.backend services",
+    "cwd": "/Users/dev/Library/Containers/com.docker.docker/Data",
+    "container": "web-postgres-1"
   }
 ]
 ```
 
 `command` is the full command line, which `process` cuts to 9 characters, and `cwd` is the folder the process runs in, as a full path. Either one is `-` when killport can't read it: the process belongs to another user (try `sudo`) or exited during the scan. The first seven keys are the same as in v1.0.0.
+
+`container` is the name of the Docker container that publishes the port, or `null` when the port isn't Docker's or no container was found. `pid` and `process` stay those of the listening process, Docker's port forwarder.
 
 `--port` and `--process` filter the JSON too. `--json` can't be combined with `--kill`.
 
@@ -183,9 +221,9 @@ killport [options]
 | Option | Short | Argument | Description |
 |--------|-------|----------|-------------|
 | `--port` | `-p` | `<1-65535>` | Show only this port |
-| `--process` | | `<text>` | Show only processes whose name, full command line or folder contains the text, ignoring case. Alias: `--proc` |
-| `--kill` | `-k` | `<1-65535>` | Kill the process listening on this port, without the menu |
-| `--force` | `-f` | | Send SIGKILL instead of SIGTERM. Needs `--kill` |
+| `--process` | | `<text>` | Show only processes whose name, full command line, folder or Docker container name contains the text, ignoring case. Alias: `--proc` |
+| `--kill` | `-k` | `<1-65535>` | Kill the process listening on this port, or stop the Docker container that publishes it, without the menu |
+| `--force` | `-f` | | Send SIGKILL instead of SIGTERM (`docker kill` instead of `docker stop`). Needs `--kill` |
 | `--allow-protected` | | | Allow `--kill` on a protected process |
 | `--json` | | | Print the port list as JSON |
 | `--help` | `-h` | | Show help |
@@ -196,7 +234,7 @@ killport [options]
 | Code | Meaning |
 |------|---------|
 | `0` | Success |
-| `1` | No process on the `--kill` port, the kill failed, the scan failed, or the OS isn't supported |
+| `1` | No process on the `--kill` port, killport refused it (protected, or a Docker port with no container), the kill or `docker stop` failed, the scan failed, or the OS isn't supported |
 | `2` | Invalid flags or values |
 
 ### Safety labels
@@ -206,10 +244,13 @@ killport [options]
 | `dev` | Name starts with a common dev server (`node`, `python`, `java`, `ruby`, `php`, `deno`, `bun`, `cargo`, `go`, `rails`, `vite`) | Kills |
 | `app` | An app helper (browsers, Electron, editor helpers) | Kills |
 | `check` | Unknown process | Kills |
+| `docker` | Docker's port forwarder (`com.docker.backend`, `docker-proxy`), on any port | Stops the container; refuses if no container was found, even with `--allow-protected` |
 | `system` | A known macOS system service | Refuses |
 | `priv` | Port below 1024 | Refuses |
 
 In the menu, everything except `dev` asks for a second confirmation.
+
+`docker` is not protected because killport never signals Docker's process: the worst it does is stop one container, after the same checks as any other port. It is checked first, so a container publishing port 80 is labelled `docker`, not `priv`.
 
 ## How it works
 
@@ -228,6 +269,14 @@ lsof -iTCP -sTCP:LISTEN -P -n
 
 The output is parsed, de-duplicated (a process listening on both IPv4 and IPv6 shows once), and sorted by port, then PID. On Linux, if `lsof` is missing or finds nothing, killport runs `netstat -tlnp`, then `ss -Htlnp`.
 
+If any port belongs to Docker's port forwarder, killport then runs, once:
+
+```
+docker ps --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Ports}}'
+```
+
+and matches each Docker port to the container that publishes it, by port number and, when several containers publish the same port on different addresses, by address. A port it can't match to exactly one container gets no container.
+
 Then it reads the full command line and working directory of the processes it found. On macOS it runs these two at the same time, each once for all the PIDs:
 
 ```
@@ -237,7 +286,7 @@ lsof -a -d cwd -Fpn -p <pid,pid,...>
 
 On Linux it reads `/proc/<pid>/cmdline` and `/proc/<pid>/cwd` instead. A value it can't read shows as `-`; it never stops the scan.
 
-`--port` filters before this step, so only that port's processes are asked about. `--process` filters after it, because it also matches the command line and folder.
+`--port` filters before these steps, so only that port's processes are asked about. `--process` filters after them, because it also matches the container name, command line and folder.
 
 ### Kill flow
 
@@ -256,16 +305,19 @@ killport is a local, read-then-act tool.
 |--------|-----------|-------|
 | Scan ports | `lsof` (or `netstat`/`ss` on Linux) with fixed arguments, without a shell | Read-only |
 | Read command lines and folders | `ps` and `lsof` with fixed arguments and the scanned PIDs, without a shell (`/proc` on Linux) | Read-only |
+| Find containers | `docker ps` with fixed arguments, without a shell, only when Docker owns a listening port | Read-only |
 | Kill a process | the `kill` system call with SIGTERM or SIGKILL | Only after confirmation in the menu, or when you pass `--kill` |
+| Stop a container | `docker stop <id>` (or `docker kill <id>` with `--force`), without a shell | Only after confirmation in the menu, or when you pass `--kill` |
 | Check if a process is alive | the `kill` system call with signal 0 | Read-only |
 
 **What killport does not do:**
-- **No network:** no telemetry, no analytics, no update checks.
+- **No network:** no telemetry, no analytics, no update checks. The `docker` command it runs talks to your Docker daemon, usually over a local socket.
 - **No files:** no config files, logs or temp files.
 - **Nothing left running:** it runs, shows results and exits.
 - **No secrets:** it reads no credentials. The environment variables it looks at are terminal and colour settings, such as `NO_COLOR`, `CLICOLOR`, `COLORTERM` and `TERM`, and `HOME` to show folders as `~`. Command lines can hold secrets passed as arguments (`--token=...`), as anyone running `ps` can see; killport prints them only in `--json`, never in the table.
 - **Never a process group:** it only signals single positive PIDs, never 0 or a negative number, which `kill` would apply to whole process groups.
-- **Names can't take over your terminal:** process, user, address, command and folder names come from other programs, so control characters in them are shown as `?`.
+- **Never Docker itself:** a port owned by Docker's port forwarder is never signalled; killport stops the container or refuses.
+- **Names can't take over your terminal:** process, user, address, command, folder and container names, and Docker's error messages, come from other programs, so control characters in them are shown as `?`.
 
 killport's own code contains no `unsafe` Rust. It can only kill processes your user may signal; anything else needs `sudo`.
 
@@ -290,6 +342,10 @@ sudo killport --kill 80
 ### Ports show `ControlCe` as the process name
 
 That's macOS **Control Center**, which uses ports 5000 and 7000 for AirPlay Receiver. You can turn it off in **System Settings → General → AirDrop & Handoff → AirPlay Receiver**.
+
+### A port shows `com.docke` or `docker-pr`
+
+That's Docker forwarding a port to a container. With the `docker` command installed and the daemon running, killport shows the container's name instead. See [Docker containers](#docker-containers).
 
 ### Process names are cut short
 

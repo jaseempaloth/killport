@@ -11,7 +11,8 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-use crate::ports::{PortEntry, run_command};
+use crate::command::run_command;
+use crate::ports::PortEntry;
 
 /// How long `ps` or `lsof` may take. The command line and folder are extras: if they are
 /// slow, the ports are shown without them.
@@ -84,7 +85,7 @@ fn read_with_ps_and_lsof(pids: &[u32]) -> Context {
 fn stdout_of(command: Command) -> Option<String> {
     run_command(command, CONTEXT_TIMEOUT)
         .ok()
-        .map(|(_status, stdout)| stdout)
+        .map(|output| output.stdout)
 }
 
 /// Reads `/proc/<pid>/cmdline` and `/proc/<pid>/cwd`. Another user's `cwd` can't be read
@@ -332,6 +333,7 @@ mod tests {
             state: State::Listen,
             command: UNKNOWN.to_owned(),
             cwd: UNKNOWN.to_owned(),
+            container: None,
         }];
         add_context(&mut entries);
 

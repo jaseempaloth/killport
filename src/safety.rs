@@ -1,5 +1,7 @@
 //! Safety labels: how careful to be before killing the process on a port.
 
+use crate::docker;
+
 /// macOS system services, matched against the whole lowercased process name.
 const SYSTEM_PROCESSES: [&str; 14] = [
     "airplayxpchelper",
@@ -49,6 +51,9 @@ pub enum Level {
 /// The label shown in the TYPE column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Label {
+    /// Docker's port forwarder, for a port a container publishes. Killing it would not
+    /// stop the container, so killport stops the container instead.
+    Docker,
     /// A port below 1024.
     Priv,
     /// A known macOS system service.
@@ -64,6 +69,7 @@ pub enum Label {
 impl Label {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Docker => "docker",
             Self::Priv => "priv",
             Self::System => "system",
             Self::App => "app",
@@ -75,7 +81,8 @@ impl Label {
     pub fn level(self) -> Level {
         match self {
             Self::Priv | Self::System => Level::Protected,
-            Self::App | Self::Check => Level::Caution,
+            // Not protected: killport never signals Docker itself, only stops one container.
+            Self::Docker | Self::App | Self::Check => Level::Caution,
             Self::Dev => Level::Normal,
         }
     }
@@ -83,6 +90,11 @@ impl Label {
     /// Why the label applies, for confirmation prompts and refusals.
     pub fn reason(self, process: &str) -> String {
         match self {
+            Self::Docker => {
+                "Docker publishes this port for a container. killport stops the container, \
+                 not Docker."
+                    .to_owned()
+            }
             Self::Priv => "Privileged ports usually belong to system services.".to_owned(),
             Self::System => format!("{process} looks like a macOS system service."),
             Self::App => format!("{process} looks like an app support process, not a dev server."),
@@ -93,10 +105,15 @@ impl Label {
 }
 
 /// Labels the process on a port. The first matching rule wins.
+///
+/// Docker comes first: a container publishing port 80 is still a container, and the
+/// `priv` rule must not lead to killing Docker itself.
 pub fn classify(port: u16, process: &str) -> Label {
     let name = process.to_lowercase();
 
-    if port < 1024 {
+    if docker::is_docker_owner(process) {
+        Label::Docker
+    } else if port < 1024 {
         Label::Priv
     } else if SYSTEM_PROCESSES.contains(&name.as_str()) {
         Label::System
@@ -166,6 +183,21 @@ mod tests {
     }
 
     #[test]
+    fn docker_port_forwarders_are_docker_on_any_port() {
+        for process in [
+            "com.docke",
+            "com.docker.backend",
+            "docker-pr",
+            "docker-proxy",
+        ] {
+            assert_eq!(classify(5432, process), Label::Docker, "{process}");
+            assert_eq!(classify(80, process), Label::Docker, "{process}");
+        }
+        assert_eq!(classify(2375, "dockerd"), Label::Check);
+        assert_eq!(Label::Docker.level(), Level::Caution);
+    }
+
+    #[test]
     fn unknown_processes_need_checking() {
         assert_eq!(classify(6379, "redis-server"), Label::Check);
         assert_eq!(Label::Check.level(), Level::Caution);
@@ -192,6 +224,10 @@ mod tests {
         assert_eq!(
             Label::Check.reason("x"),
             "Unknown process. Check the PID before killing it."
+        );
+        assert_eq!(
+            Label::Docker.reason("com.docke"),
+            "Docker publishes this port for a container. killport stops the container, not Docker."
         );
     }
 }

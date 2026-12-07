@@ -3,8 +3,10 @@
 //! `main.rs` parses arguments with [`cli::parse`] and passes them to [`run`].
 
 pub mod cli;
+mod command;
 pub mod context;
 pub mod display;
+pub mod docker;
 pub mod interactive;
 pub mod kill;
 pub mod ports;
@@ -27,9 +29,10 @@ pub fn run(cli: &Cli) -> ExitCode {
     loop {
         let spinner = (!cli.json).then(|| start_spinner("Scanning ports...".to_owned()));
         let scanned = ports::listening_ports().map(|ports| {
-            // `--port` filters first, so command lines and folders are read only for its
-            // processes. `--process` matches those too, so it filters after they are read.
+            // `--port` filters first, so containers, command lines and folders are looked
+            // up only for its processes. `--process` matches those too, so it filters last.
             let mut ports = ports::filter_by_port(ports, cli.port);
+            docker::attach_containers(&mut ports);
             context::add_context(&mut ports);
             ports::filter_by_process(ports, cli.process.as_deref())
         });

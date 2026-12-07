@@ -10,7 +10,7 @@ use anstyle::{Ansi256Color, AnsiColor, Color, RgbColor, Style};
 use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::ports::{PortEntry, UNKNOWN};
-use crate::safety::{self, Level};
+use crate::safety::{self, Label, Level};
 
 /// A spinner with `message` on stderr until `finish_and_clear` is called.
 /// It draws nothing when stderr is not a terminal.
@@ -279,7 +279,7 @@ fn render_table(
             ((index + 1).to_string(), theme.muted),
             (format!(":{}", entry.port), theme.port_for(entry.port)),
             (entry.pid.to_string(), theme.pid),
-            (printable(&entry.process), theme.process),
+            (printable(shown_name(entry)), theme.process),
             (printable(&entry.user), theme.user),
             (printable(&entry.local_address), theme.dim),
             (entry.protocol.as_str().to_owned(), theme.muted),
@@ -294,7 +294,7 @@ fn render_table(
         lines.join("\n"),
         paint(theme.muted, "ℹ"),
         paint(theme.danger, "system/priv"),
-        paint(theme.warn, "app/check"),
+        paint(theme.warn, caution_labels(ports)),
         paint(theme.muted, ports_listening(ports.len())),
     )
 }
@@ -317,7 +317,7 @@ fn render_compact(ports: &[PortEntry], home: Option<&str>, theme: &Theme) -> Str
                     theme.process,
                     format!(
                         "{:<COMPACT_PROCESS_WIDTH$}",
-                        truncate(&printable(&entry.process), COMPACT_PROCESS_WIDTH)
+                        truncate(&printable(shown_name(entry)), COMPACT_PROCESS_WIDTH)
                     ),
                 ),
                 paint(
@@ -344,9 +344,31 @@ fn render_compact(ports: &[PortEntry], home: Option<&str>, theme: &Theme) -> Str
         lines.join("\n"),
         paint(theme.muted, "ℹ"),
         paint(theme.danger, "system/priv"),
-        paint(theme.warn, "app/check"),
+        paint(theme.warn, caution_labels(ports)),
         paint(theme.muted, ports_listening(ports.len())),
     )
+}
+
+/// The name in the PROCESS column: the container for a Docker port whose container is
+/// known (the TYPE column then says `docker`), otherwise the process.
+fn shown_name(entry: &PortEntry) -> &str {
+    entry
+        .container
+        .as_ref()
+        .map_or(&entry.process, |container| &container.name)
+}
+
+/// The labels the footer lists as "review first". `docker` is named only when a Docker
+/// port is shown, so the footer for other lists stays as it was.
+fn caution_labels(ports: &[PortEntry]) -> &'static str {
+    let any_docker = ports
+        .iter()
+        .any(|entry| safety::classify(entry.port, &entry.process) == Label::Docker);
+    if any_docker {
+        "app/check/docker"
+    } else {
+        "app/check"
+    }
 }
 
 /// One table cell: the text cut to fit, padded to the column width with one space each side.
@@ -447,6 +469,7 @@ fn is_wide(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::docker::Container;
     use crate::ports::{Protocol, State};
 
     /// The home folder the sample folders are under.
@@ -468,6 +491,7 @@ mod tests {
                 state: State::Listen,
                 command: format!("{process} --serve"),
                 cwd: cwd.to_owned(),
+                container: None,
             };
         vec![
             entry(80, 1, "nginx", "root", "0.0.0.0", Protocol::Tcp, "/"),
@@ -650,11 +674,11 @@ mod tests {
     }
 
     #[test]
-    fn json_keeps_the_v1_format_and_key_order_then_adds_command_and_cwd() {
+    fn json_keeps_the_v1_format_and_key_order_then_adds_command_cwd_and_container() {
         let ports = &sample_ports()[1..2];
         assert_eq!(
             render_json(ports),
-            "[\n  {\n    \"protocol\": \"TCP\",\n    \"localAddress\": \"127.0.0.1\",\n    \"port\": 3000,\n    \"pid\": 12345,\n    \"process\": \"node\",\n    \"user\": \"dev\",\n    \"state\": \"LISTEN\",\n    \"command\": \"node --serve\",\n    \"cwd\": \"/Users/dev/Developer/app\"\n  }\n]\n"
+            "[\n  {\n    \"protocol\": \"TCP\",\n    \"localAddress\": \"127.0.0.1\",\n    \"port\": 3000,\n    \"pid\": 12345,\n    \"process\": \"node\",\n    \"user\": \"dev\",\n    \"state\": \"LISTEN\",\n    \"command\": \"node --serve\",\n    \"cwd\": \"/Users/dev/Developer/app\",\n    \"container\": null\n  }\n]\n"
         );
         assert_eq!(render_json(&[]), "[]\n");
     }
@@ -687,5 +711,84 @@ mod tests {
         assert_eq!(in_folder("/srv/app", 40), " in /srv/app");
         assert_eq!(in_folder("/srv/a/very/long/path", 10), " in …long/path");
         assert_eq!(in_folder("/srv/\u{1b}[2J", 40), " in /srv/?[2J");
+    }
+
+    fn docker_ports() -> Vec<PortEntry> {
+        let mut ports = sample_ports();
+        let docker = |port, container: Option<&str>| PortEntry {
+            protocol: Protocol::Tcp,
+            local_address: "127.0.0.1".to_owned(),
+            port,
+            pid: 11684,
+            process: "com.docke".to_owned(),
+            user: "dev".to_owned(),
+            state: State::Listen,
+            command: "/Applications/Docker.app/Contents/MacOS/com.docker.backend".to_owned(),
+            cwd: "/".to_owned(),
+            container: container.map(|name| Container {
+                id: "4f2a9c1b7e3d".to_owned(),
+                name: name.to_owned(),
+            }),
+        };
+        ports.push(docker(5432, Some("web-postgres-1")));
+        ports.push(docker(6379, None));
+        ports
+    }
+
+    #[test]
+    fn docker_rows_show_the_container_and_the_docker_label() {
+        for columns in [60, 96, 120] {
+            let output = plain(&render_ports(
+                &docker_ports(),
+                columns,
+                HOME,
+                &Theme::new(true),
+            ));
+            let row = |port: &str| {
+                output
+                    .lines()
+                    .find(|line| line.contains(port))
+                    .unwrap_or_else(|| panic!("{columns} columns: no row for {port}"))
+                    .to_owned()
+            };
+
+            let with_container = row(":5432");
+            assert!(with_container.contains("web-postg"), "{with_container}");
+            assert!(!with_container.contains("com.docke"), "{with_container}");
+            assert!(with_container.contains("docker"), "{with_container}");
+
+            // No container found: the process name is shown, still labelled docker.
+            let without = row(":6379");
+            assert!(without.contains("com.docke"), "{without}");
+            assert!(
+                without.trim_end_matches(['│', ' ']).ends_with("docker"),
+                "{without}"
+            );
+
+            assert!(output.contains("app/check/docker"), "{columns} columns");
+        }
+    }
+
+    #[test]
+    fn container_names_are_made_printable() {
+        let mut ports = docker_ports();
+        ports[4].container.as_mut().expect("has a container").name = "w\u{1b}]0;x\u{7}".to_owned();
+
+        for columns in [60, 96, 120] {
+            let output = render_ports(&ports, columns, HOME, &Theme::new(true));
+            assert!(!output.contains('\u{7}'), "{columns} columns");
+            assert!(plain(&output).contains("w?]0;x?"), "{columns} columns");
+        }
+    }
+
+    #[test]
+    fn json_shows_the_container_name() {
+        let ports = &docker_ports()[4..];
+        let json: serde_json::Value =
+            serde_json::from_str(&render_json(ports)).expect("valid JSON");
+
+        assert_eq!(json[0]["process"], "com.docke");
+        assert_eq!(json[0]["container"], "web-postgres-1");
+        assert_eq!(json[1]["container"], serde_json::Value::Null);
     }
 }
