@@ -443,6 +443,33 @@ mod tests {
     }
 
     #[test]
+    fn vm_ports_need_allow_protected() {
+        // Port 22 too: a VM forwarding a privileged port is refused as a VM, not as priv.
+        for (port, process) in [
+            (2222, "qemu-syst"),
+            (22, "qemu-syst"),
+            (8080, "QEMULaunc"),
+            (3000, "limactl"),
+            (5432, "OrbStack\\"),
+        ] {
+            let ports = vec![entry(port, 4242, process)];
+            assert_eq!(
+                choose_target(&ports, port, false),
+                Err(Refusal::Protected {
+                    target: &ports[0],
+                    label: Label::Vm
+                }),
+                "{process} on {port}"
+            );
+            assert_eq!(
+                choose_target(&ports, port, true),
+                Ok(Action::Signal(&ports[0])),
+                "{process} on {port}"
+            );
+        }
+    }
+
+    #[test]
     fn caution_entries_are_not_refused() {
         let ports = vec![entry(6379, 42, "redis-server"), entry(9222, 43, "Google")];
         assert_eq!(

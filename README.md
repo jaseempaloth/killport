@@ -50,7 +50,7 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 
 - **Every listening TCP port in one table:** port, PID, process, user, address, protocol and a safety label. Narrow terminals get a compact view.
 - **Which project is it?** Under each row is the folder the process runs in, so two `node` servers are easy to tell apart. `--json` adds the full command line.
-- **Safety labels:** each process is marked `dev`, `app`, `check`, `docker`, `system` or `priv`, so a dev server is easy to tell apart from a system service.
+- **Safety labels:** each process is marked `dev`, `app`, `check`, `docker`, `vm`, `system` or `priv`, so a dev server is easy to tell apart from a system service or a virtual machine.
 - **Docker-aware:** a port a container publishes shows the container's name, and killing it stops that container with `docker stop`, not Docker itself.
 - **Interactive menu:** pick a row, confirm, and killport stops it. Anything that isn't a known dev server asks a second time.
 - **Scriptable:** `--kill <port>` kills without a menu, `--json` prints machine-readable output, and exit codes tell scripts what happened.
@@ -147,7 +147,7 @@ killport --kill 3000 --force
 
 ### Protected processes
 
-Ports below 1024 and known macOS system services are protected. `--kill` refuses them unless you pass `--allow-protected`:
+Ports below 1024, known macOS system services and processes that run a virtual machine are protected. `--kill` refuses them unless you pass `--allow-protected`:
 
 ```bash
 killport --kill 5000 --allow-protected
@@ -167,6 +167,21 @@ killport --kill 5432 --force  # docker kill <container>
 `docker stop` lets the container shut down cleanly; Docker sends SIGKILL itself if it hasn't exited after its stop timeout (10 seconds unless the container sets another). killport waits up to 60 seconds for the answer.
 
 If `docker ps` names no container for a Docker port (the `docker` command is missing, the daemon is stopped, or the current Docker context points at another engine), killport refuses to kill it, even with `--allow-protected` or `--force`. Stop the container with `docker stop` yourself.
+
+### Virtual machines
+
+A port a virtual machine forwards to the Mac is often held by the process that runs the whole VM, not by the server inside it. Killing that process stops the VM and everything in it. killport labels these processes `vm` and protects them on any port:
+
+| Tool | Process on the port (`lsof` name) | Killing it |
+|------|-----------------------------------|------------|
+| QEMU with `hostfwd` | `qemu-system-*` (`qemu-syst`) | Powers the VM off at once, without a clean guest shutdown |
+| UTM, QEMU backend | `QEMULauncher` (`QEMULaunc`) | The same: UTM runs QEMU inside it |
+| Lima | `limactl` (the host agent) | Shuts the VM down |
+| OrbStack | `OrbStack Helper` | Takes OrbStack down with every container and machine |
+
+`--kill` refuses these unless you pass `--allow-protected`. To free the port, stop the server inside the VM, or stop the VM with its own tool (`limactl stop`, the UTM window, `orb stop`).
+
+Some forwards are held by a process that is safe to kill and are not labelled `vm`: an `ssh -L` tunnel, Colima's default forwarder and Lima's SSH forwarder show as `ssh`, and killing them only drops the forwards. The VM keeps running.
 
 ### JSON output
 
@@ -242,12 +257,13 @@ killport [options]
 | `app` | An app helper (browsers, Electron, editor helpers) | Kills |
 | `check` | Unknown process | Kills |
 | `docker` | Docker Desktop's port forwarder (`com.docker.backend`), on any port | Stops the container; refuses if no container was found, even with `--allow-protected` |
+| `vm` | A process that runs a whole virtual machine (`qemu-system-*`, UTM's `QEMULauncher`, Lima's `limactl`, `OrbStack Helper`), on any port | Refuses |
 | `system` | A known macOS system service | Refuses |
 | `priv` | Port below 1024 | Refuses |
 
 In the menu, everything except `dev` asks for a second confirmation.
 
-`docker` is not protected because killport never signals Docker's process: the worst it does is stop one container, after the same checks as any other port. It is checked first, so a container publishing port 80 is labelled `docker`, not `priv`.
+`docker` is not protected because killport never signals Docker's process: the worst it does is stop one container, after the same checks as any other port. It is checked first, so a container publishing port 80 is labelled `docker`, not `priv`. `vm` comes next, so a VM forwarding port 22 is labelled `vm` and its refusal says the VM would stop.
 
 ## How it works
 
@@ -343,6 +359,10 @@ That's macOS **Control Center**, which uses ports 5000 and 7000 for AirPlay Rece
 ### A port shows `com.docke` or `docker-pr`
 
 That's Docker forwarding a port to a container. With the `docker` command installed and the daemon running, killport shows the container's name instead. See [Docker containers](#docker-containers).
+
+### A port shows `qemu-syst`, `QEMULaunc`, `limactl` or `OrbStack`
+
+That's a virtual machine forwarding a port to your Mac. Killing the process stops the whole VM, so killport labels it `vm` and refuses it without `--allow-protected`. See [Virtual machines](#virtual-machines).
 
 ### Process names are cut short
 

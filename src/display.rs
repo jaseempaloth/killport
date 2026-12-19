@@ -293,7 +293,7 @@ fn render_table(
         "{}\n\n  {} {} are protected · {} means review before killing · {}\n\n",
         lines.join("\n"),
         paint(theme.muted, "ℹ"),
-        paint(theme.danger, "system/priv"),
+        paint(theme.danger, protected_labels(ports)),
         paint(theme.warn, caution_labels(ports)),
         paint(theme.muted, ports_listening(ports.len())),
     )
@@ -343,7 +343,7 @@ fn render_compact(ports: &[PortEntry], home: Option<&str>, theme: &Theme) -> Str
         "{}\n\n  {} Compact view · {} protected · {} review first · {}\n\n",
         lines.join("\n"),
         paint(theme.muted, "ℹ"),
-        paint(theme.danger, "system/priv"),
+        paint(theme.danger, protected_labels(ports)),
         paint(theme.warn, caution_labels(ports)),
         paint(theme.muted, ports_listening(ports.len())),
     )
@@ -356,6 +356,19 @@ fn shown_name(entry: &PortEntry) -> &str {
         .container
         .as_ref()
         .map_or(&entry.process, |container| &container.name)
+}
+
+/// The labels the footer lists as protected. `vm` is named only when a VM port is shown,
+/// so the footer for other lists stays as it was.
+fn protected_labels(ports: &[PortEntry]) -> &'static str {
+    let any_vm = ports
+        .iter()
+        .any(|entry| safety::classify(entry.port, &entry.process) == Label::Vm);
+    if any_vm {
+        "system/priv/vm"
+    } else {
+        "system/priv"
+    }
 }
 
 /// The labels the footer lists as "review first". `docker` is named only when a Docker
@@ -766,6 +779,31 @@ mod tests {
             );
 
             assert!(output.contains("app/check/docker"), "{columns} columns");
+        }
+    }
+
+    #[test]
+    fn the_footer_names_vm_as_protected_only_when_a_vm_port_is_shown() {
+        let mut ports = sample_ports();
+        for columns in [60, 96, 120] {
+            let output = plain(&render_ports(&ports, columns, HOME, &Theme::new(true)));
+            assert!(output.contains("system/priv "), "{columns} columns");
+            assert!(!output.contains("/vm"), "{columns} columns");
+        }
+
+        ports.push(PortEntry {
+            port: 2222,
+            process: "qemu-syst".to_owned(),
+            ..ports[0].clone()
+        });
+        for columns in [60, 96, 120] {
+            let output = plain(&render_ports(&ports, columns, HOME, &Theme::new(true)));
+            assert!(output.contains("system/priv/vm"), "{columns} columns");
+            let row = output
+                .lines()
+                .find(|line| line.contains(":2222"))
+                .unwrap_or_else(|| panic!("{columns} columns: no VM row"));
+            assert!(row.trim_end_matches(['│', ' ']).ends_with("vm"), "{row}");
         }
     }
 

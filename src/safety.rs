@@ -37,6 +37,18 @@ const DEV_PROCESS_PREFIXES: [&str; 11] = [
     "bun", "cargo", "deno", "go", "java", "node", "php", "python", "rails", "ruby", "vite",
 ];
 
+/// Starts of the program names of processes that run a whole virtual machine and listen
+/// on its forwarded ports, matched against the start of the lowercased name after the last
+/// `/`. Each is at most 9 characters, so lsof's cut of the name matches too.
+///
+/// - `qemu-syst`: `qemu-system-*`, whose user networking (`hostfwd`) listens inside the
+///   VM process. Not `qemu`, so `qemu-nbd` and `qemu-img` do not count.
+/// - `qemulaunc`: UTM's `QEMULauncher`, which runs QEMU for each VM.
+/// - `limactl`: Lima's host agent (`limactl hostagent`), also used by Colima.
+/// - `orbstack`: `OrbStack Helper`, which manages OrbStack's VM and listens on its
+///   forwarded ports. Killing it takes down OrbStack with every container and machine.
+const VM_PROCESS_PREFIXES: [&str; 4] = ["qemu-syst", "qemulaunc", "limactl", "orbstack"];
+
 /// How careful to be before killing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -54,6 +66,9 @@ pub enum Label {
     /// Docker's port forwarder, for a port a container publishes. Killing it would not
     /// stop the container, so killport stops the container instead.
     Docker,
+    /// A process that runs a whole virtual machine and forwards this port from it. Killing
+    /// it stops the VM, not only the service on the port.
+    Vm,
     /// A port below 1024.
     Priv,
     /// A known macOS system service.
@@ -70,6 +85,7 @@ impl Label {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Docker => "docker",
+            Self::Vm => "vm",
             Self::Priv => "priv",
             Self::System => "system",
             Self::App => "app",
@@ -80,7 +96,7 @@ impl Label {
 
     pub fn level(self) -> Level {
         match self {
-            Self::Priv | Self::System => Level::Protected,
+            Self::Vm | Self::Priv | Self::System => Level::Protected,
             // Not protected: killport never signals Docker itself, only stops one container.
             Self::Docker | Self::App | Self::Check => Level::Caution,
             Self::Dev => Level::Normal,
@@ -95,6 +111,10 @@ impl Label {
                  not Docker."
                     .to_owned()
             }
+            Self::Vm => format!(
+                "{process} runs a virtual machine and forwards this port from it. Killing it \
+                 stops the whole VM, not only the service on this port."
+            ),
             Self::Priv => "Privileged ports usually belong to system services.".to_owned(),
             Self::System => format!("{process} looks like a macOS system service."),
             Self::App => format!("{process} looks like an app support process, not a dev server."),
@@ -107,12 +127,15 @@ impl Label {
 /// Labels the process on a port. The first matching rule wins.
 ///
 /// Docker comes first: a container publishing port 80 is still a container, and the
-/// `priv` rule must not lead to killing Docker itself.
+/// `priv` rule must not lead to killing Docker itself. A VM comes next, so a VM forwarding
+/// port 80 says that killing it stops the VM.
 pub fn classify(port: u16, process: &str) -> Label {
     let name = process.to_lowercase();
 
     if docker::is_docker_owner(process) {
         Label::Docker
+    } else if is_vm_owner(process) {
+        Label::Vm
     } else if port < 1024 {
         Label::Priv
     } else if SYSTEM_PROCESSES.contains(&name.as_str()) {
@@ -130,6 +153,15 @@ pub fn classify(port: u16, process: &str) -> Label {
     } else {
         Label::Check
     }
+}
+
+/// Whether `process` runs a whole virtual machine: see [`VM_PROCESS_PREFIXES`]. Takes the
+/// part after the last `/`, so a full program path matches too.
+fn is_vm_owner(process: &str) -> bool {
+    let name = process.rsplit('/').next().unwrap_or(process).to_lowercase();
+    VM_PROCESS_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 #[cfg(test)]
@@ -193,6 +225,38 @@ mod tests {
     }
 
     #[test]
+    fn vm_processes_are_protected_on_any_port() {
+        for process in [
+            // lsof's 9-character cut, as the scan reports it.
+            "qemu-syst",
+            "QEMULaunc",
+            "limactl",
+            "OrbStack\\",
+            // Full names and paths.
+            "qemu-system-aarch64",
+            "qemu-system-x86_64",
+            "QEMULauncher",
+            "OrbStack Helper",
+            "/opt/homebrew/bin/limactl",
+            "/Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/\
+             QEMULauncher.app/Contents/MacOS/QEMULauncher",
+        ] {
+            assert_eq!(classify(2222, process), Label::Vm, "{process}");
+            assert_eq!(classify(80, process), Label::Vm, "{process}");
+        }
+        assert_eq!(Label::Vm.level(), Level::Protected);
+    }
+
+    #[test]
+    fn qemu_tools_and_tunnels_are_not_vms() {
+        // qemu-nbd serves a disk image over TCP; killing it stops no VM. An ssh -L tunnel
+        // (also Colima's default port forwarder) only drops its forwards when killed.
+        for process in ["qemu-nbd", "qemu-img", "ssh", "lima", "orb", "colima"] {
+            assert_eq!(classify(10809, process), Label::Check, "{process}");
+        }
+    }
+
+    #[test]
     fn unknown_processes_need_checking() {
         assert_eq!(classify(6379, "redis-server"), Label::Check);
         assert_eq!(Label::Check.level(), Level::Caution);
@@ -219,6 +283,11 @@ mod tests {
         assert_eq!(
             Label::Check.reason("x"),
             "Unknown process. Check the PID before killing it."
+        );
+        assert_eq!(
+            Label::Vm.reason("qemu-syst"),
+            "qemu-syst runs a virtual machine and forwards this port from it. Killing it \
+             stops the whole VM, not only the service on this port."
         );
         assert_eq!(
             Label::Docker.reason("com.docke"),

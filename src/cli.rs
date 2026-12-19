@@ -56,7 +56,7 @@ pub struct Cli {
     #[arg(short, long, requires = "kill")]
     pub force: bool,
 
-    /// Permit direct kill for protected system/privileged ports
+    /// Permit direct kill for protected system, privileged and VM ports
     #[arg(long)]
     pub allow_protected: bool,
 
