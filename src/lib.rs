@@ -3,7 +3,10 @@
 //! `main.rs` parses arguments with [`cli::parse`] and passes them to [`run`].
 
 pub mod cli;
+mod command;
+pub mod context;
 pub mod display;
+pub mod docker;
 pub mod interactive;
 pub mod kill;
 pub mod ports;
@@ -25,13 +28,20 @@ pub fn run(cli: &Cli) -> ExitCode {
 
     loop {
         let spinner = (!cli.json).then(|| start_spinner("Scanning ports...".to_owned()));
-        let scanned = ports::listening_ports();
+        let scanned = ports::listening_ports().map(|ports| {
+            // `--port` filters first, so containers, command lines and folders are looked
+            // up only for its processes. `--process` matches those too, so it filters last.
+            let mut ports = ports::filter_by_port(ports, cli.port);
+            docker::attach_containers(&mut ports);
+            context::add_context(&mut ports);
+            ports::filter_by_process(ports, cli.process.as_deref())
+        });
         if let Some(spinner) = &spinner {
             spinner.finish_and_clear();
         }
 
         let ports = match scanned {
-            Ok(ports) => ports::filter(ports, cli.port, cli.process.as_deref()),
+            Ok(ports) => ports,
             Err(err) if cli.json => {
                 anstream::eprintln!("{err:#}");
                 return ExitCode::FAILURE;
@@ -53,6 +63,8 @@ pub fn run(cli: &Cli) -> ExitCode {
             text.push_str(&display::render_ports(
                 &ports,
                 display::stdout_columns(),
+                display::home_dir().as_deref(),
+                std::env::var("USER").ok().as_deref(),
                 &theme,
             ));
             text

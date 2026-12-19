@@ -1,11 +1,18 @@
-//! End-to-end checks of `--kill`. Each test starts its own listener and kills only that.
+//! End-to-end checks of `--kill`, and of the command and folder `--json` shows. Each test
+//! starts its own listener and kills only that.
 //!
 //! The listener is this test binary run again with [`HELPER_ENV`] set: the
 //! `listener_helper` test then binds a free port, prints it, and waits to be killed.
+//!
+//! Docker tests never run the real `docker`: [`FakeDocker`] puts a script of that name
+//! first on killport's PATH.
 
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -16,6 +23,7 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 
 const HELPER_ENV: &str = "KILLPORT_TEST_LISTENER";
+const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 
@@ -78,6 +86,15 @@ impl Listener {
             .arg("trap '' TERM; exec \"$0\" \"$@\"")
             .arg(std::env::current_exe().expect("test binary path"));
         Self::spawn(command, "1")
+    }
+
+    /// A listener run from a copy of this test binary named `com.docker.backend`, so
+    /// killport sees Docker Desktop's port forwarder.
+    fn start_as_docker_forwarder(dir: &Path) -> Self {
+        let copy = dir.join("com.docker.backend");
+        fs::copy(std::env::current_exe().expect("test binary path"), &copy)
+            .expect("copy the test binary");
+        Self::spawn(StdCommand::new(copy), "1")
     }
 
     fn helper_command() -> StdCommand {
@@ -162,6 +179,20 @@ impl Drop for Listener {
     }
 }
 
+/// The listener's folder as killport shows it: the folder the tests run in, which the
+/// listener inherits, with the home folder as `~`.
+fn listener_folder() -> String {
+    killport::display::folder(&listener_cwd(), std::env::var("HOME").ok().as_deref())
+}
+
+fn listener_cwd() -> String {
+    std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .expect("current directory")
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// killport with stdin that is not a terminal, so it never prompts.
 fn killport() -> Command {
     let mut command = Command::cargo_bin("killport").expect("the killport binary is built");
@@ -179,11 +210,36 @@ fn kill_stops_the_listener_with_sigterm() {
         .success()
         .stdout(predicate::str::contains("Killed "))
         .stdout(predicate::str::contains(format!(
-            "(PID {}) on port :{}",
-            listener.pid, listener.port
+            "(PID {}) in {} on port :{}",
+            listener.pid,
+            listener_folder(),
+            listener.port
         )));
 
     assert_eq!(listener.wait_for_exit().signal(), Some(SIGTERM));
+}
+
+#[test]
+fn json_shows_the_listener_command_and_folder() {
+    let listener = Listener::start();
+
+    let output = killport()
+        .args(["--json", "--port", &listener.port.to_string()])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let entries: serde_json::Value = serde_json::from_slice(&output).expect("stdout is JSON");
+    let entry = &entries[0];
+
+    assert_eq!(entry["pid"], listener.pid);
+    let exe = std::env::current_exe().expect("test binary path");
+    let name = exe.file_name().expect("file name").to_string_lossy();
+    let command = entry["command"].as_str().expect("command is a string");
+    assert!(command.contains(&*name), "{command}");
+    assert!(command.contains("listener_helper"), "{command}");
+    assert_eq!(entry["cwd"], listener_cwd());
 }
 
 #[test]
@@ -256,6 +312,31 @@ fn port_with_no_listener_is_an_error() {
 }
 
 #[test]
+fn process_filter_finds_what_to_kill_by_its_command_line() {
+    // The listener's name is the test binary's, cut to 9 characters; only its command
+    // line holds `listener_helper`.
+    let mut listener = Listener::start();
+
+    killport()
+        .args([
+            "--kill",
+            &listener.port.to_string(),
+            "--process",
+            "LISTENER_HELPER",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "(PID {}) in {} on port :{}",
+            listener.pid,
+            listener_folder(),
+            listener.port
+        )));
+
+    assert_eq!(listener.wait_for_exit().signal(), Some(SIGTERM));
+}
+
+#[test]
 fn filters_apply_before_choosing_what_to_kill() {
     let listener = Listener::start();
 
@@ -273,4 +354,234 @@ fn filters_apply_before_choosing_what_to_kill() {
         ));
 
     assert!(listener.is_running());
+}
+
+/// A directory of one test's own under the system temp directory, removed on drop.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(test: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("killport-test-{}-{test}", std::process::id()));
+        // Best effort: a directory left by an earlier crash would make `create_dir` fail.
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).expect("create the scratch directory");
+        Self(path)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        // Best effort: a leftover temp directory harms nothing.
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What the fake `docker ps` answers.
+#[derive(Clone, Copy)]
+enum Ps {
+    /// Lists container `fake-web` (ID `0123abcd`) publishing the listener's port.
+    ListsTheContainer,
+    /// Lists no container.
+    ListsNothing,
+    /// Fails like `docker ps` with a stopped daemon.
+    Fails,
+}
+
+/// A fake Docker for one test: a listener that looks like Docker's port forwarder, and a
+/// `docker` script that records its arguments. The script's `stop` and `kill` end the
+/// listener with SIGINT, a signal killport never sends, so a listener that exits with
+/// SIGINT was stopped through `docker`.
+struct FakeDocker {
+    listener: Listener,
+    dir: ScratchDir,
+}
+
+impl FakeDocker {
+    const ID: &str = "0123abcd";
+    const NAME: &str = "fake-web";
+
+    fn start(test: &str, ps: Ps) -> Self {
+        let dir = ScratchDir::new(test);
+        let listener = Listener::start_as_docker_forwarder(&dir.0);
+
+        let ps_answer = match ps {
+            Ps::ListsTheContainer => format!(
+                "printf '%s\\t%s\\t%s\\n' {} {} '127.0.0.1:{}->80/tcp'",
+                Self::ID,
+                Self::NAME,
+                listener.port
+            ),
+            Ps::ListsNothing => ":".to_owned(),
+            Ps::Fails => "echo 'Cannot connect to the Docker daemon' >&2; exit 1".to_owned(),
+        };
+        let script = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> '{log}'\n\
+             case \"$1\" in\n\
+             ps) {ps_answer} ;;\n\
+             stop|kill) kill -INT {pid}; echo \"$2\" ;;\n\
+             *) exit 64 ;;\n\
+             esac\n",
+            log = dir.0.join("docker.log").display(),
+            pid = listener.pid,
+        );
+        let docker = dir.0.join("docker");
+        fs::write(&docker, script).expect("write the fake docker");
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755))
+            .expect("make the fake docker executable");
+
+        Self { listener, dir }
+    }
+
+    /// killport with the fake `docker` first on PATH, followed by the system directories
+    /// that hold `lsof`, `ps` and `sh`.
+    fn killport(&self) -> Command {
+        let mut command = killport();
+        command.env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.dir.0.display()),
+        );
+        command
+    }
+
+    fn port(&self) -> String {
+        self.listener.port.to_string()
+    }
+
+    /// The `docker` commands run so far, one per line.
+    fn calls(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.0.join("docker.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Whether the fake `docker stop` or `docker kill` ran.
+    fn stopped_anything(&self) -> bool {
+        self.calls()
+            .iter()
+            .any(|call| call.starts_with("stop") || call.starts_with("kill"))
+    }
+}
+
+#[test]
+fn kill_on_a_docker_port_stops_the_container_not_docker() {
+    let mut docker = FakeDocker::start("docker-stop", Ps::ListsTheContainer);
+
+    docker
+        .killport()
+        .args(["--kill", &docker.port()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Stopped container fake-web on port :{}",
+            docker.port()
+        )));
+
+    assert!(
+        docker.calls().contains(&format!("stop {}", FakeDocker::ID)),
+        "{:?}",
+        docker.calls()
+    );
+    assert_eq!(docker.listener.wait_for_exit().signal(), Some(SIGINT));
+}
+
+#[test]
+fn force_on_a_docker_port_kills_the_container() {
+    let mut docker = FakeDocker::start("docker-kill", Ps::ListsTheContainer);
+
+    docker
+        .killport()
+        .args(["--kill", &docker.port(), "--force"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Killed container fake-web"));
+
+    assert!(
+        docker.calls().contains(&format!("kill {}", FakeDocker::ID)),
+        "{:?}",
+        docker.calls()
+    );
+    assert_eq!(docker.listener.wait_for_exit().signal(), Some(SIGINT));
+}
+
+#[test]
+fn a_docker_port_without_a_container_is_never_killed() {
+    for (test, ps) in [
+        ("docker-no-container", Ps::ListsNothing),
+        ("docker-daemon-down", Ps::Fails),
+    ] {
+        let docker = FakeDocker::start(test, ps);
+
+        for extra in [&[][..], &["--force", "--allow-protected"]] {
+            docker
+                .killport()
+                .args(["--kill", &docker.port()])
+                .args(extra)
+                .assert()
+                .code(1)
+                .stdout("")
+                .stderr(predicate::str::contains("Refusing to kill Docker"))
+                .stderr(predicate::str::contains("docker stop"));
+        }
+
+        assert!(docker.listener.is_running(), "{test}");
+        assert!(!docker.stopped_anything(), "{test}: {:?}", docker.calls());
+    }
+}
+
+#[test]
+fn a_stopped_docker_daemon_is_not_an_error() {
+    let docker = FakeDocker::start("docker-daemon-down-json", Ps::Fails);
+
+    let output = docker
+        .killport()
+        .args(["--json", "--port", &docker.port()])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let json: serde_json::Value = serde_json::from_slice(&output).expect("stdout is JSON");
+
+    assert_eq!(json.as_array().map(Vec::len), Some(1), "{json}");
+    assert!(
+        json[0]["process"]
+            .as_str()
+            .is_some_and(|process| process.starts_with("com.docke")),
+        "{json}"
+    );
+    assert_eq!(json[0]["container"], serde_json::Value::Null);
+    assert!(docker.calls().iter().any(|call| call.starts_with("ps")));
+}
+
+#[test]
+fn json_table_and_filter_show_the_container() {
+    let docker = FakeDocker::start("docker-show", Ps::ListsTheContainer);
+
+    let output = docker
+        .killport()
+        .args(["--json", "--process", FakeDocker::NAME])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let json: serde_json::Value = serde_json::from_slice(&output).expect("stdout is JSON");
+    assert_eq!(json.as_array().map(Vec::len), Some(1), "{json}");
+    assert_eq!(json[0]["port"], docker.listener.port);
+    assert_eq!(json[0]["container"], FakeDocker::NAME);
+
+    docker
+        .killport()
+        .args(["--port", &docker.port()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(FakeDocker::NAME))
+        .stdout(predicate::str::contains("docker"))
+        .stdout(predicate::str::contains("app/check/docker"));
+
+    assert!(!docker.stopped_anything(), "{:?}", docker.calls());
 }

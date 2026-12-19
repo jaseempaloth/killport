@@ -3,8 +3,8 @@
 use inquire::validator::Validation;
 use inquire::{Confirm, Select, Text};
 
-use crate::display::{Theme, paint, paint_prompt, printable};
-use crate::kill::perform_kill;
+use crate::display::{Theme, in_folder, paint, paint_prompt, printable};
+use crate::kill::{self, Action};
 use crate::ports::PortEntry;
 use crate::safety::{self, Level};
 
@@ -20,6 +20,10 @@ pub enum Outcome {
 const KILL: &str = "Kill a port";
 const RESCAN: &str = "Rescan";
 const EXIT: &str = "Exit";
+
+/// The longest folder shown in a question. Longer ones are cut from the start, so the
+/// question stays on one line in most terminals.
+const PROMPT_FOLDER_WIDTH: usize = 40;
 
 /// Shows `Kill a port` / `Rescan` / `Exit` (the default) and carries out the choice.
 /// Esc or Ctrl-C at the menu counts as Exit.
@@ -44,7 +48,8 @@ pub fn run_menu(ports: &[PortEntry], theme: &Theme) -> Outcome {
     }
 }
 
-/// Asks for a row, confirms, asks again for anything not labelled `dev`, then kills.
+/// Asks for a row, confirms, asks again for anything not labelled `dev`, then kills the
+/// process, or stops the container for a Docker port.
 fn kill_from_menu(ports: &[PortEntry], theme: &Theme) {
     let count = ports.len();
     let message = paint_prompt(theme.brand, "Enter row number to kill:");
@@ -63,27 +68,54 @@ fn kill_from_menu(ports: &[PortEntry], theme: &Theme) {
     };
     let target = &ports[index];
 
-    let question = format!(
-        "Kill {} (PID {}) on port {}?",
-        paint_prompt(theme.process, printable(&target.process)),
-        paint_prompt(theme.pid, target.pid),
-        paint_prompt(theme.port, format!(":{}", target.port)),
-    );
+    // The menu asks before protected processes rather than refusing them, so only a
+    // Docker port with no container is refused, before any question.
+    let action = match kill::action_for(target, true) {
+        Ok(action) => action,
+        Err(refusal) => {
+            kill::print_refusal(&refusal, target.port, theme);
+            return;
+        }
+    };
+
+    let question = match &action {
+        Action::Signal(target) => format!(
+            "Kill {} (PID {}){} on port {}?",
+            paint_prompt(theme.process, printable(&target.process)),
+            paint_prompt(theme.pid, target.pid),
+            paint_prompt(theme.folder, in_folder(&target.cwd, PROMPT_FOLDER_WIDTH)),
+            paint_prompt(theme.port, format!(":{}", target.port)),
+        ),
+        Action::StopContainer { target, container } => format!(
+            "Stop Docker container {} on port {}?",
+            paint_prompt(theme.process, printable(&container.name)),
+            paint_prompt(theme.port, format!(":{}", target.port)),
+        ),
+    };
     if !confirm(&question) {
         anstream::println!("\n  {}\n", paint(theme.muted, "Cancelled."));
         return;
     }
 
-    let label = safety::classify(target.port, &target.process);
-    if label.level() != Level::Normal {
-        let reason = printable(&label.reason(&target.process));
-        if !confirm(&format!("{reason} Continue anyway?")) {
-            anstream::println!("\n  {}\n", paint(theme.muted, "Left process running."));
-            return;
-        }
+    if let Some(reason) = second_question_reason(&action)
+        && !confirm(&format!("{} Continue anyway?", printable(&reason)))
+    {
+        anstream::println!("\n  {}\n", paint(theme.muted, "Left process running."));
+        return;
     }
 
-    perform_kill(target, false, true, theme);
+    kill::perform(&action, false, true, theme);
+}
+
+/// Why to ask a second time before signalling a process that isn't a common dev server.
+/// `None` for a dev server, and for stopping a container: the first question already
+/// says that the container is stopped, not Docker.
+fn second_question_reason(action: &Action) -> Option<String> {
+    let Action::Signal(target) = action else {
+        return None;
+    };
+    let label = safety::classify(target.port, &target.process);
+    (label.level() != Level::Normal).then(|| label.reason(&target.process))
 }
 
 /// A yes/no question defaulting to no. Esc, Ctrl-C or a failed prompt count as no.
@@ -111,6 +143,48 @@ pub fn parse_row(input: &str, count: usize) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::docker::Container;
+    use crate::ports::{Protocol, State, UNKNOWN};
+
+    fn entry(port: u16, process: &str) -> PortEntry {
+        PortEntry {
+            protocol: Protocol::Tcp,
+            local_address: "127.0.0.1".to_owned(),
+            port,
+            pid: 42,
+            process: process.to_owned(),
+            user: "dev".to_owned(),
+            state: State::Listen,
+            command: UNKNOWN.to_owned(),
+            cwd: UNKNOWN.to_owned(),
+            container: None,
+        }
+    }
+
+    #[test]
+    fn only_non_dev_processes_get_a_second_question() {
+        let node = entry(3000, "node");
+        let unknown = entry(3000, "nginx");
+        assert_eq!(second_question_reason(&Action::Signal(&node)), None);
+        assert_eq!(
+            second_question_reason(&Action::Signal(&unknown)).as_deref(),
+            Some("Unknown process. Check the PID before killing it.")
+        );
+    }
+
+    #[test]
+    fn stopping_a_container_asks_once() {
+        let target = entry(18080, "com.docker.backend");
+        let container = Container {
+            id: "abc".to_owned(),
+            name: "kp-test".to_owned(),
+        };
+        let action = Action::StopContainer {
+            target: &target,
+            container: &container,
+        };
+        assert_eq!(second_question_reason(&action), None);
+    }
 
     #[test]
     fn row_numbers_are_one_based() {

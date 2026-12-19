@@ -1,5 +1,4 @@
-//! End-to-end checks of the `killport` binary. Tests that scan run the real `lsof`
-//! (or `netstat`/`ss` on Linux).
+//! End-to-end checks of the `killport` binary. Tests that scan run the real `lsof`.
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -80,6 +79,28 @@ fn json_filter_with_no_match_prints_an_empty_array() {
         .assert()
         .success()
         .stdout("[]\n");
+}
+
+#[test]
+fn process_filter_matches_the_full_command_line() {
+    // This test process listens on a port. Its file name, such as `cli-0a1b2c3d4e5f6a7b`,
+    // is longer than the name lsof shows, so only the full command line can match it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+    let port = listener.local_addr().expect("local address").port();
+    let exe = std::env::current_exe().expect("test binary path");
+    let name = exe.file_name().expect("file name").to_string_lossy();
+
+    let output = killport()
+        .args(["--json", "--port", &port.to_string(), "--process", &name])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let value: serde_json::Value = serde_json::from_slice(&output).expect("stdout is JSON");
+
+    assert_eq!(value[0]["pid"], std::process::id(), "{value}");
+    assert_eq!(value.as_array().map(Vec::len), Some(1), "{value}");
 }
 
 #[test]
