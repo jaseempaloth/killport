@@ -275,7 +275,7 @@ If any port belongs to Docker's port forwarder, killport then runs, once:
 docker ps --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Ports}}'
 ```
 
-and matches each Docker port to the container that publishes it, by port number and, when several containers publish the same port on different addresses, by address. A port it can't match to exactly one container gets no container.
+and matches each Docker port to the container that publishes it, by port number and address (`*`, `::` and `0.0.0.0` all count as every address). A port it can't match to exactly one container gets no container, so a process that only looks like Docker can't make killport stop one.
 
 Then it reads the full command line and working directory of the processes it found. On macOS it runs these two at the same time, each once for all the PIDs:
 

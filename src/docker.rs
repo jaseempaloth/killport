@@ -184,25 +184,24 @@ fn parse_mapping(mapping: &str) -> Option<(String, u16, u16)> {
     (first <= last).then(|| (normalize_address(address), first, last))
 }
 
-/// The container publishing `port`, or `None` when no container does or when it is
-/// unclear which one does.
+/// The container publishing `port` on `address`, or `None` when no container does or when
+/// it is unclear which one does.
 ///
-/// Containers may publish the same host port on different addresses, and the scan
-/// shows one entry per process and port. The entry's address then decides; when it
-/// still matches more than one container, there is no answer rather than a guess.
+/// Both the port and the address must match. Matching on the port alone would let any
+/// process with a Docker-like name, listening on the same port at another address, stand
+/// in for the container, and `--kill` would then stop that container. Addresses are
+/// compared after [`normalize_address`], so `*`, `::` and `0.0.0.0` all count as the
+/// wildcard address.
 pub fn container_for<'a>(
     published: &'a [Published],
     port: u16,
     address: &str,
 ) -> Option<&'a Container> {
-    let on_port: Vec<&Published> = published.iter().filter(|p| p.covers(port)).collect();
-    single_container(&on_port).or_else(|| {
-        let on_address: Vec<&Published> = on_port
-            .into_iter()
-            .filter(|p| p.address == address)
-            .collect();
-        single_container(&on_address)
-    })
+    let matching: Vec<&Published> = published
+        .iter()
+        .filter(|p| p.covers(port) && p.address == address)
+        .collect();
+    single_container(&matching)
 }
 
 /// The container shared by every mapping, when there is exactly one.
@@ -347,7 +346,7 @@ Cannot connect to the Docker daemon at unix:///var/run/docker.sock.
     }
 
     #[test]
-    fn finds_the_container_by_port() {
+    fn finds_the_container_by_port_and_address() {
         let published = vec![
             published("aaa", "web", "0.0.0.0", 8080, 8080),
             published("aaa", "web", "0.0.0.0", 8080, 8080),
@@ -358,12 +357,37 @@ Cannot connect to the Docker daemon at unix:///var/run/docker.sock.
             container_for(&published, 8080, "0.0.0.0"),
             Some(&container("aaa", "web"))
         );
-        // The scanned address may differ (an IPv6 socket, say); one container is enough.
         assert_eq!(
-            container_for(&published, 5432, "::1"),
+            container_for(&published, 5432, "127.0.0.1"),
             Some(&container("bbb", "db"))
         );
         assert_eq!(container_for(&published, 3000, "0.0.0.0"), None);
+    }
+
+    #[test]
+    fn a_listener_on_another_address_is_not_the_container() {
+        // One container publishes each port, but the listener is somewhere else: it is a
+        // different process, so it must not be taken for the container.
+        let published = vec![
+            published("aaa", "web", "127.0.0.1", 8080, 8080),
+            published("bbb", "db", "0.0.0.0", 5432, 5432),
+        ];
+
+        assert_eq!(container_for(&published, 8080, "192.168.1.5"), None);
+        assert_eq!(container_for(&published, 8080, "::1"), None);
+        assert_eq!(container_for(&published, 5432, "192.168.1.5"), None);
+    }
+
+    #[test]
+    fn the_wildcard_address_matches_however_it_is_written() {
+        // `docker ps` writes `0.0.0.0` and `[::]`, lsof writes `*`.
+        let published = parse_ps_output("abc\tweb\t0.0.0.0:8080->80/tcp, [::]:8080->80/tcp\n");
+        let scanned = normalize_address("*");
+
+        assert_eq!(
+            container_for(&published, 8080, &scanned),
+            Some(&container("abc", "web"))
+        );
     }
 
     #[test]
