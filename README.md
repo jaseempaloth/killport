@@ -28,9 +28,8 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 │ 1    │ :3000    │ 42019    │ node                 │ dev          │ 127.0.0.1          │ TCP    │ dev      │
 │      │ ~/Developer/shop-web                                                                               │
 ├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
-│ 2    │ :5000    │ 604      │ ControlCe            │ dev          │ 0.0.0.0            │ TCP    │ system   │
-│      │ /                                                                                                  │
-├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
+│ 2    │ :5000    │ 604      │ AirPlay Receiver     │ dev          │ 0.0.0.0            │ TCP    │ system   │
+├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
 │ 3    │ :5432    │ 789      │ postgres             │ postgres     │ 0.0.0.0            │ TCP    │ check    │
 │      │ -                                                                                                  │
 ├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
@@ -48,8 +47,8 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 
 ## Features
 
-- **Every listening TCP port in one table:** port, PID, process, user, address, protocol and a safety label. Narrow terminals get a compact view.
-- **Which project is it?** Under each row is the folder the process runs in, so two `node` servers are easy to tell apart. `--json` adds the full command line.
+- **Every listening TCP port in one table:** port, PID, process, user, address, protocol and a safety label. Process names are the program's full name (`Code Helper (Plugin)`, not `lsof`'s `Code\x20H`). The USER column shows only when some port belongs to another user; otherwise PROCESS gets its room. Narrow terminals get a compact view.
+- **Which project is it?** Under each row is the folder the process runs in, so two `node` servers are easy to tell apart. Rows where it would say nothing have no folder line: system services and app helpers running in `/`, and Docker container rows. `--json` adds the full command line.
 - **Safety labels:** each process is marked `dev`, `app`, `check`, `docker`, `system` or `priv`, so a dev server is easy to tell apart from a system service.
 - **Docker-aware:** a port a container publishes shows the container's name, and killing it stops that container with `docker stop`, not Docker itself.
 - **Interactive menu:** pick a row, confirm, and killport stops it. Anything that isn't a known dev server asks a second time.
@@ -280,8 +279,8 @@ Then it reads the full command line, working directory and program of the proces
 ps -ww -o pid= -o command= -p <pid,pid,...>
 lsof -a -d cwd,txt -Fpfn -p <pid,pid,...>
 ```
-The program's file name (the first `txt` file `lsof` lists) replaces the 9-character name from the scan, but only when it starts with that name. It is the program the process runs, not a title the process gave itself, so a `node` server that renames itself still shows as `node` and keeps its `dev` label.
 
+The program's file name (the first `txt` file `lsof` lists) replaces the 9-character name from the scan, but only when it starts with that name. It is the program the process runs, not a title the process gave itself, so a `node` server that renames itself still shows as `node` and keeps its `dev` label.
 
 A value it can't read shows as `-`; it never stops the scan.
 

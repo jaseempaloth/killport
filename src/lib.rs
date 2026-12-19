@@ -64,6 +64,7 @@ pub fn run(cli: &Cli) -> ExitCode {
                 &ports,
                 display::stdout_columns(),
                 display::home_dir().as_deref(),
+                std::env::var("USER").ok().as_deref(),
                 &theme,
             ));
             text

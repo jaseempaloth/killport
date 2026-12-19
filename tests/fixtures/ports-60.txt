@@ -1,5 +1,4 @@
  1  :80      1        nginx           root        priv
-    /
  2  :3000    12345    node            dev         dev
     ~/Developer/app
  3  :5000    916      ControlCe       jaseempal…  system

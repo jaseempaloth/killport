@@ -39,6 +39,8 @@ const FULL_WIDTHS: [usize; 8] = [6, 10, 10, 22, 14, 20, 8, 10];
 const HEADERS: [&str; 8] = [
     "#", "PORT", "PID", "PROCESS", "USER", "ADDRESS", "PROTO", "TYPE",
 ];
+const PROCESS_COLUMN: usize = 3;
+const USER_COLUMN: usize = 4;
 
 const COMPACT_PROCESS_WIDTH: usize = 14;
 const COMPACT_USER_WIDTH: usize = 10;
@@ -196,11 +198,13 @@ pub fn render_banner(theme: &Theme) -> String {
 }
 
 /// The port table, the compact view for narrow terminals, or the "no ports" line.
-/// Folders under `home` are shown with `~`.
+/// Folders under `home` are shown with `~`. When every process belongs to `me`, the user
+/// running killport, the USER column is left out and PROCESS gets its room.
 pub fn render_ports(
     ports: &[PortEntry],
     columns: usize,
     home: Option<&str>,
+    me: Option<&str>,
     theme: &Theme,
 ) -> String {
     if ports.is_empty() {
@@ -210,9 +214,10 @@ pub fn render_ports(
             paint(theme.bold, "No listening ports found."),
         );
     }
+    let show_user = !me.is_some_and(|me| ports.iter().all(|entry| entry.user == me));
     match layout_for(columns) {
-        Layout::Compact => render_compact(ports, home, theme),
-        Layout::Table(widths) => render_table(ports, &widths, home, theme),
+        Layout::Compact => render_compact(ports, home, show_user, theme),
+        Layout::Table(widths) => render_table(ports, &widths, home, show_user, theme),
     }
 }
 
@@ -224,16 +229,33 @@ pub fn render_json(ports: &[PortEntry]) -> String {
     json
 }
 
-/// The table. Under each row, a line spanning every column but `#` shows the folder;
-/// the header has a `FOLDER` line to match. The table stays as wide as without it.
+/// The table. Under each row with a folder worth showing (see [`shown_folder`]), a line
+/// spanning every column but `#` shows it; the header has a `FOLDER` line to match when
+/// any row has one. The table stays as wide as without the folders, and as wide without
+/// the USER column: PROCESS takes its width.
 fn render_table(
     ports: &[PortEntry],
     widths: &[usize; 8],
     home: Option<&str>,
+    show_user: bool,
     theme: &Theme,
 ) -> String {
+    let mut widths = widths.to_vec();
+    let mut headers = HEADERS.to_vec();
+    if !show_user {
+        // The USER cell and the bar before it.
+        widths[PROCESS_COLUMN] += widths.remove(USER_COLUMN) + 1;
+        headers.remove(USER_COLUMN);
+    }
+    let folders: Vec<Option<String>> = ports
+        .iter()
+        .map(|entry| shown_folder(entry, home))
+        .collect();
+    let any_folder = folders.iter().any(Option::is_some);
+
     // A horizontal line, with `first` where it meets the bar after `#` and `rest` where
-    // it meets the other bars. Folder lines have no bars after the first.
+    // it meets the other bars. Folder lines have no bars after the first, so a line under
+    // one uses `┬` and `─` where a line under a row of cells uses `┼` and `┴`.
     let rule = |left: &str, first: &str, rest: &str, right: &str| {
         let mut line = left.to_owned();
         for (index, &width) in widths.iter().enumerate() {
@@ -248,10 +270,10 @@ fn render_table(
         paint(theme.border, line)
     };
     let bar = paint(theme.border, "│");
-    let row = |cells: [(String, Style); 8]| {
+    let row = |cells: Vec<(String, Style)>| {
         let cells: Vec<String> = cells
             .iter()
-            .zip(widths)
+            .zip(&widths)
             .map(|((text, style), &width)| cell(text, width, *style))
             .collect();
         format!("{bar}{}{bar}", cells.join(&bar))
@@ -269,13 +291,23 @@ fn render_table(
 
     let mut lines = vec![
         rule("┌", "┬", "┬", "┐"),
-        row(HEADERS.map(|header| (header.to_owned(), theme.header))),
-        folder_line("FOLDER", theme.header),
+        row(headers
+            .iter()
+            .map(|header| ((*header).to_owned(), theme.header))
+            .collect()),
     ];
-    for (index, entry) in ports.iter().enumerate() {
+    if any_folder {
+        lines.push(folder_line("FOLDER", theme.header));
+    }
+    let mut under_folder = any_folder;
+    for (index, (entry, shown)) in ports.iter().zip(&folders).enumerate() {
         let label = safety::classify(entry.port, &entry.process);
-        lines.push(rule("├", "┼", "┬", "┤"));
-        lines.push(row([
+        lines.push(if under_folder {
+            rule("├", "┼", "┬", "┤")
+        } else {
+            rule("├", "┼", "┼", "┤")
+        });
+        let mut cells = vec![
             ((index + 1).to_string(), theme.muted),
             (format!(":{}", entry.port), theme.port_for(entry.port)),
             (entry.pid.to_string(), theme.pid),
@@ -284,10 +316,21 @@ fn render_table(
             (printable(&entry.local_address), theme.dim),
             (entry.protocol.as_str().to_owned(), theme.muted),
             (label.as_str().to_owned(), theme.level(label.level())),
-        ]));
-        lines.push(folder_line(&folder(&entry.cwd, home), theme.folder));
+        ];
+        if !show_user {
+            cells.remove(USER_COLUMN);
+        }
+        lines.push(row(cells));
+        if let Some(shown) = shown {
+            lines.push(folder_line(shown, theme.folder));
+        }
+        under_folder = shown.is_some();
     }
-    lines.push(rule("└", "┴", "─", "┘"));
+    lines.push(if under_folder {
+        rule("└", "┴", "─", "┘")
+    } else {
+        rule("└", "┴", "┴", "┘")
+    });
 
     format!(
         "{}\n\n  {} {} are protected · {} means review before killing · {}\n\n",
@@ -299,14 +342,34 @@ fn render_table(
     )
 }
 
-/// One line per port, then an indented line with its folder.
-fn render_compact(ports: &[PortEntry], home: Option<&str>, theme: &Theme) -> String {
+/// The folder to show under a row, or `None` when it would say nothing: `/`, where
+/// system services and app helpers run, or a container row, whose process is Docker's
+/// forwarder running in Docker's own data folder. A folder that couldn't be read shows
+/// as `-`, so a missing folder still tells you `sudo` may show it.
+fn shown_folder(entry: &PortEntry, home: Option<&str>) -> Option<String> {
+    (entry.cwd != "/" && entry.container.is_none()).then(|| folder(&entry.cwd, home))
+}
+
+/// One line per port, then an indented line with its folder when there is one worth
+/// showing. Without the USER column, PROCESS takes its width.
+fn render_compact(
+    ports: &[PortEntry],
+    home: Option<&str>,
+    show_user: bool,
+    theme: &Theme,
+) -> String {
+    // The USER column and the two spaces after it.
+    let process_width = if show_user {
+        COMPACT_PROCESS_WIDTH
+    } else {
+        COMPACT_PROCESS_WIDTH + COMPACT_USER_WIDTH + 2
+    };
     let lines: Vec<String> = ports
         .iter()
         .enumerate()
         .map(|(index, entry)| {
             let label = safety::classify(entry.port, &entry.process);
-            let line = [
+            let mut line = vec![
                 paint(theme.muted, format!("{:>2}", index + 1)),
                 paint(
                     theme.port_for(entry.port),
@@ -316,26 +379,30 @@ fn render_compact(ports: &[PortEntry], home: Option<&str>, theme: &Theme) -> Str
                 paint(
                     theme.process,
                     format!(
-                        "{:<COMPACT_PROCESS_WIDTH$}",
-                        truncate(&printable(shown_name(entry)), COMPACT_PROCESS_WIDTH)
+                        "{:<process_width$}",
+                        truncate(&printable(shown_name(entry)), process_width)
                     ),
                 ),
-                paint(
+            ];
+            if show_user {
+                line.push(paint(
                     theme.user,
                     format!(
                         "{:<COMPACT_USER_WIDTH$}",
                         truncate(&printable(&entry.user), COMPACT_USER_WIDTH)
                     ),
+                ));
+            }
+            line.push(paint(theme.level(label.level()), label.as_str()));
+            let line = line.join("  ");
+            match shown_folder(entry, home) {
+                Some(shown) => format!(
+                    "{line}\n{}{}",
+                    " ".repeat(COMPACT_FOLDER_INDENT),
+                    paint(theme.folder, truncate_start(&shown, COMPACT_FOLDER_WIDTH))
                 ),
-                paint(theme.level(label.level()), label.as_str()),
-            ]
-            .join("  ");
-            let shown = truncate_start(&folder(&entry.cwd, home), COMPACT_FOLDER_WIDTH);
-            format!(
-                "{line}\n{}{}",
-                " ".repeat(COMPACT_FOLDER_INDENT),
-                paint(theme.folder, shown)
-            )
+                None => line,
+            }
         })
         .collect();
 
@@ -544,7 +611,7 @@ mod tests {
 
     #[test]
     fn compact_view_matches_fixture() {
-        let output = render_ports(&sample_ports(), 60, HOME, &Theme::new(true));
+        let output = render_ports(&sample_ports(), 60, HOME, None, &Theme::new(true));
         assert_eq!(
             plain(&output),
             include_str!("../tests/fixtures/ports-60.txt")
@@ -553,7 +620,7 @@ mod tests {
 
     #[test]
     fn medium_table_matches_fixture() {
-        let output = render_ports(&sample_ports(), 96, HOME, &Theme::new(true));
+        let output = render_ports(&sample_ports(), 96, HOME, None, &Theme::new(true));
         assert_eq!(
             plain(&output),
             include_str!("../tests/fixtures/ports-96.txt")
@@ -562,7 +629,7 @@ mod tests {
 
     #[test]
     fn full_table_matches_fixture() {
-        let output = render_ports(&sample_ports(), 120, HOME, &Theme::new(true));
+        let output = render_ports(&sample_ports(), 120, HOME, None, &Theme::new(true));
         assert_eq!(
             plain(&output),
             include_str!("../tests/fixtures/ports-120.txt")
@@ -570,8 +637,96 @@ mod tests {
     }
 
     #[test]
+    fn the_user_column_is_left_out_when_every_process_is_mine() {
+        let mut ports = sample_ports();
+        for entry in &mut ports {
+            entry.user = "dev".to_owned();
+        }
+        ports[0].process = "Code Helper (Plugin)".to_owned();
+
+        for columns in [60, 96, 120] {
+            let with_user = plain(&render_ports(
+                &ports,
+                columns,
+                HOME,
+                None,
+                &Theme::new(true),
+            ));
+            let mine = plain(&render_ports(
+                &ports,
+                columns,
+                HOME,
+                Some("dev"),
+                &Theme::new(true),
+            ));
+            assert!(with_user.contains("USER") || columns == 60, "{columns}");
+            assert!(!mine.contains("USER"), "{columns}: {mine}");
+            // PROCESS takes the room: the table is as wide as before.
+            let width = |text: &str| text.lines().map(display_width).max();
+            assert_eq!(width(&with_user), width(&mine), "{columns}");
+        }
+        // Wide enough now for the whole name at 120 columns.
+        let mine = plain(&render_ports(
+            &ports,
+            120,
+            HOME,
+            Some("dev"),
+            &Theme::new(true),
+        ));
+        assert!(mine.contains("Code Helper (Plugin)"), "{mine}");
+
+        // One process of another user brings the column back.
+        ports[1].user = "root".to_owned();
+        let mixed = plain(&render_ports(
+            &ports,
+            120,
+            HOME,
+            Some("dev"),
+            &Theme::new(true),
+        ));
+        assert!(mixed.contains("USER") && mixed.contains("root"), "{mixed}");
+    }
+
+    #[test]
+    fn rows_without_a_useful_folder_have_no_folder_line() {
+        let mut ports = sample_ports();
+        for entry in &mut ports {
+            entry.cwd = "/".to_owned();
+        }
+        let output = plain(&render_ports(&ports, 120, HOME, None, &Theme::new(true)));
+        assert!(!output.contains("FOLDER"), "{output}");
+        assert_eq!(
+            output.lines().filter(|line| line.starts_with('│')).count(),
+            5
+        );
+        // Only the top line has `┬`: every other line meets the bars above it.
+        assert_eq!(output.lines().filter(|line| line.contains('┬')).count(), 1);
+        assert!(output.contains("└──────┴──────────┴"), "{output}");
+    }
+
+    #[test]
+    fn container_rows_leave_out_dockers_own_folder() {
+        let mut ports = docker_ports();
+        for entry in &mut ports {
+            entry.cwd = "/Users/dev/Library/Containers/com.docker.docker/Data".to_owned();
+        }
+        for columns in [60, 120] {
+            let output = plain(&render_ports(
+                &ports,
+                columns,
+                HOME,
+                None,
+                &Theme::new(true),
+            ));
+            let shown = output.matches("com.docker.docker/Data").count();
+            let without_container = ports.iter().filter(|p| p.container.is_none()).count();
+            assert_eq!(shown, without_container, "{columns}: {output}");
+        }
+    }
+
+    #[test]
     fn empty_list_matches_v1() {
-        let output = render_ports(&[], 96, HOME, &Theme::new(true));
+        let output = render_ports(&[], 96, HOME, None, &Theme::new(true));
         assert_eq!(
             plain(&output),
             include_str!("../tests/fixtures/ports-empty.txt")
@@ -631,7 +786,7 @@ mod tests {
 
     #[test]
     fn rendered_output_carries_colour_codes() {
-        let output = render_ports(&sample_ports(), 96, HOME, &Theme::new(true));
+        let output = render_ports(&sample_ports(), 96, HOME, None, &Theme::new(true));
         assert!(output.contains("\u{1b}["));
         assert_ne!(output, plain(&output));
     }
@@ -654,7 +809,7 @@ mod tests {
         ports[2].cwd = "/tmp/\u{1b}]0;folder\u{7}".to_owned();
 
         for columns in [60, 96, 120] {
-            let output = render_ports(&ports, columns, HOME, &Theme::new(true));
+            let output = render_ports(&ports, columns, HOME, None, &Theme::new(true));
             for control in ['\u{7}', '\u{9b}', '\r'] {
                 assert!(!output.contains(control), "{columns} columns: {control:?}");
             }
@@ -742,6 +897,7 @@ mod tests {
                 &docker_ports(),
                 columns,
                 HOME,
+                None,
                 &Theme::new(true),
             ));
             let row = |port: &str| {
@@ -775,7 +931,7 @@ mod tests {
         ports[4].container.as_mut().expect("has a container").name = "w\u{1b}]0;x\u{7}".to_owned();
 
         for columns in [60, 96, 120] {
-            let output = render_ports(&ports, columns, HOME, &Theme::new(true));
+            let output = render_ports(&ports, columns, HOME, None, &Theme::new(true));
             assert!(!output.contains('\u{7}'), "{columns} columns");
             assert!(plain(&output).contains("w?]0;x?"), "{columns} columns");
         }
