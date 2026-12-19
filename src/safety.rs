@@ -184,12 +184,7 @@ mod tests {
 
     #[test]
     fn docker_port_forwarders_are_docker_on_any_port() {
-        for process in [
-            "com.docke",
-            "com.docker.backend",
-            "docker-pr",
-            "docker-proxy",
-        ] {
+        for process in ["com.docke", "com.docker.backend"] {
             assert_eq!(classify(5432, process), Label::Docker, "{process}");
             assert_eq!(classify(80, process), Label::Docker, "{process}");
         }

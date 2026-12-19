@@ -4,7 +4,7 @@
   <br/>
   <strong>See every port in use. Kill what you don't need. One command.</strong>
   <br/><br/>
-  <a href="#install"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-8B5CF6?style=flat-square" alt="Platform"></a>
+  <a href="#install"><img src="https://img.shields.io/badge/platform-macOS-8B5CF6?style=flat-square" alt="Platform"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.100%2B-34D399?style=flat-square" alt="Rust"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-60A5FA?style=flat-square" alt="License"></a>
   <br/><br/>
@@ -68,7 +68,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/jaseempaloth/killport/r
 
 The script downloads the prebuilt binary from the latest GitHub release and puts it in `~/.cargo/bin`.
 
-### Other Macs and Linux
+### Intel Macs
 
 Build it with Rust 1.100 or newer ([rustup.rs](https://rustup.rs)):
 
@@ -86,8 +86,8 @@ cargo install --path .
 
 ### Requirements
 
-- macOS or Linux
-- `lsof` and `ps` (built into macOS). On Linux, `ss` or `netstat` is used when `lsof` is missing or sees nothing, and command lines and folders are read from `/proc`.
+- macOS
+- `lsof` and `ps` (built into macOS).
 - Optional: the `docker` command, to name and stop the containers behind Docker ports.
 
 ## Quick start
@@ -155,10 +155,7 @@ killport --kill 5000 --allow-protected
 
 ### Docker containers
 
-When a container publishes a port, the process listening on your machine is Docker's port forwarder, not the container:
-
-- **Docker Desktop:** `com.docker.backend`, shown by `lsof` as `com.docke`. Killing it stops Docker Desktop and every container.
-- **Linux:** `docker-proxy`, one per published port. Killing it cuts the port off and leaves the container running.
+When a container publishes a port, the process listening on your Mac is Docker Desktop's port forwarder, `com.docker.backend` (shown by `lsof` as `com.docke`), not the container. Killing it stops Docker Desktop and every container.
 
 killport labels these ports `docker` and runs `docker ps` once per scan, only when such a port is found, to name the container behind each one. The table, the compact view and the menu show the container's name in the PROCESS column, and `--json` adds it as `container`. `--process` matches container names too.
 
@@ -244,7 +241,7 @@ killport [options]
 | `dev` | Name starts with a common dev server (`node`, `python`, `java`, `ruby`, `php`, `deno`, `bun`, `cargo`, `go`, `rails`, `vite`) | Kills |
 | `app` | An app helper (browsers, Electron, editor helpers) | Kills |
 | `check` | Unknown process | Kills |
-| `docker` | Docker's port forwarder (`com.docker.backend`, `docker-proxy`), on any port | Stops the container; refuses if no container was found, even with `--allow-protected` |
+| `docker` | Docker Desktop's port forwarder (`com.docker.backend`), on any port | Stops the container; refuses if no container was found, even with `--allow-protected` |
 | `system` | A known macOS system service | Refuses |
 | `priv` | Port below 1024 | Refuses |
 
@@ -267,7 +264,7 @@ lsof -iTCP -sTCP:LISTEN -P -n
 | `-P` | Don't turn port numbers into service names |
 | `-n` | Don't turn IP addresses into host names |
 
-The output is parsed, de-duplicated (a process listening on both IPv4 and IPv6 shows once), and sorted by port, then PID. On Linux, if `lsof` is missing or finds nothing, killport runs `netstat -tlnp`, then `ss -Htlnp`.
+The output is parsed, de-duplicated (a process listening on both IPv4 and IPv6 shows once), and sorted by port, then PID.
 
 If any port belongs to Docker's port forwarder, killport then runs, once:
 
@@ -277,14 +274,14 @@ docker ps --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Ports}}'
 
 and matches each Docker port to the container that publishes it, by port number and address (`*`, `::` and `0.0.0.0` all count as every address). A port it can't match to exactly one container gets no container, so a process that only looks like Docker can't make killport stop one.
 
-Then it reads the full command line and working directory of the processes it found. On macOS it runs these two at the same time, each once for all the PIDs:
+Then it reads the full command line and working directory of the processes it found. It runs these two at the same time, each once for all the PIDs:
 
 ```
 ps -ww -o pid= -o command= -p <pid,pid,...>
 lsof -a -d cwd -Fpn -p <pid,pid,...>
 ```
 
-On Linux it reads `/proc/<pid>/cmdline` and `/proc/<pid>/cwd` instead. A value it can't read shows as `-`; it never stops the scan.
+A value it can't read shows as `-`; it never stops the scan.
 
 `--port` filters before these steps, so only that port's processes are asked about. `--process` filters after them, because it also matches the container name, command line and folder.
 
@@ -303,8 +300,8 @@ killport is a local, read-then-act tool.
 
 | Action | What runs | Scope |
 |--------|-----------|-------|
-| Scan ports | `lsof` (or `netstat`/`ss` on Linux) with fixed arguments, without a shell | Read-only |
-| Read command lines and folders | `ps` and `lsof` with fixed arguments and the scanned PIDs, without a shell (`/proc` on Linux) | Read-only |
+| Scan ports | `lsof` with fixed arguments, without a shell | Read-only |
+| Read command lines and folders | `ps` and `lsof` with fixed arguments and the scanned PIDs, without a shell | Read-only |
 | Find containers | `docker ps` with fixed arguments, without a shell, only when Docker owns a listening port | Read-only |
 | Kill a process | the `kill` system call with SIGTERM or SIGKILL | Only after confirmation in the menu, or when you pass `--kill` |
 | Stop a container | `docker stop <id>` (or `docker kill <id>` with `--force`), without a shell | Only after confirmation in the menu, or when you pass `--kill` |
@@ -355,9 +352,9 @@ That's Docker forwarding a port to a container. With the `docker` command instal
 
 killport can't read the working directory of another user's process, or of one that exited during the scan. Run `sudo killport` to see other users' folders.
 
-### Windows
+### Linux and Windows
 
-killport relies on Unix tools and supports **macOS** and **Linux** only. On Windows, try `netstat -ano` or [TCPView](https://learn.microsoft.com/en-us/sysinternals/downloads/tcpview).
+killport supports **macOS** only. On Linux, try `ss -tlnp`; on Windows, try `netstat -ano` or [TCPView](https://learn.microsoft.com/en-us/sysinternals/downloads/tcpview).
 
 ## Recipes
 

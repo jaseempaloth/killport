@@ -1,11 +1,10 @@
 //! Docker-published ports.
 //!
 //! When a container publishes a port, the process listening on the host is Docker's port
-//! forwarder, not the container: `com.docker.backend` with Docker Desktop (shown by lsof
-//! as `com.docke`), or `docker-proxy` on Linux (`docker-pr`). Killing that process does
-//! not stop the container: with Docker Desktop it stops Docker and every container, and
-//! on Linux it only cuts the port off. So killport finds the container with `docker ps`
-//! and stops it with `docker stop` instead.
+//! forwarder, not the container: Docker Desktop's `com.docker.backend` (shown by lsof as
+//! `com.docke`). Killing it does not stop the container: it stops Docker and every
+//! container. So killport finds the container with `docker ps` and stops it with
+//! `docker stop` instead.
 
 use std::time::Duration;
 
@@ -21,10 +20,9 @@ const PS_TIMEOUT: Duration = Duration::from_secs(5);
 /// own stop timeout) before it sends SIGKILL, so this leaves room for that.
 const STOP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Starts of the lowercased names of Docker's port forwarders. lsof cuts names to 9
-/// characters, so `com.docker.backend` arrives as `com.docke` and `docker-proxy` as
-/// `docker-pr`.
-const OWNER_PREFIXES: [&str; 2] = ["com.docke", "docker-pr"];
+/// Start of the lowercased name of Docker Desktop's port forwarder. lsof cuts names to 9
+/// characters, so `com.docker.backend` arrives as `com.docke`.
+const OWNER_PREFIX: &str = "com.docke";
 
 /// A running container, as `docker ps` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +44,7 @@ impl Serialize for Container {
 /// names, and a full path.
 pub fn is_docker_owner(process: &str) -> bool {
     let name = process.rsplit('/').next().unwrap_or(process).to_lowercase();
-    OWNER_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    name.starts_with(OWNER_PREFIX)
 }
 
 /// Fills in `container` for each entry owned by Docker's port forwarder.
@@ -255,9 +253,7 @@ mod tests {
             "com.docke",
             "com.docker.backend",
             "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
-            "docker-pr",
-            "docker-proxy",
-            "Docker-Proxy",
+            "Com.Docker.Backend",
         ] {
             assert!(is_docker_owner(process), "{process}");
         }
@@ -267,7 +263,8 @@ mod tests {
             "com.apple.x",
             "node",
             "",
-            "my-docker-pr",
+            "my-com.docker",
+            "docker-proxy",
         ] {
             assert!(!is_docker_owner(process), "{process}");
         }

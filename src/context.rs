@@ -2,9 +2,9 @@
 //! on port 3000 can be told apart from another `node`: `lsof` cuts process names to 9
 //! characters, and many dev servers run as plain `node` or `python3`.
 //!
-//! macOS asks `ps` and `lsof` once each for every PID; Linux reads `/proc`. Anything
-//! that can't be read (another user's process, one that has exited, a tool that fails
-//! or times out) stays `-`, and is never an error.
+//! It asks `ps` and `lsof` once each for every PID. Anything that can't be read
+//! (another user's process, one that has exited, a tool that fails or times out) stays
+//! `-`, and is never an error.
 
 use std::collections::HashMap;
 use std::process::Command;
@@ -32,7 +32,6 @@ pub fn add_context(entries: &mut [PortEntry]) {
 
     let (commands, cwds) = match std::env::consts::OS {
         "macos" => read_with_ps_and_lsof(&pids),
-        "linux" => read_proc(&pids),
         _ => Context::default(),
     };
     for entry in entries {
@@ -86,25 +85,6 @@ fn stdout_of(command: Command) -> Option<String> {
     run_command(command, CONTEXT_TIMEOUT)
         .ok()
         .map(|output| output.stdout)
-}
-
-/// Reads `/proc/<pid>/cmdline` and `/proc/<pid>/cwd`. Another user's `cwd` can't be read
-/// without root, and is left out.
-fn read_proc(pids: &[u32]) -> Context {
-    let mut commands = HashMap::new();
-    let mut cwds = HashMap::new();
-    for &pid in pids {
-        if let Some(command) = std::fs::read(format!("/proc/{pid}/cmdline"))
-            .ok()
-            .and_then(|bytes| parse_proc_cmdline(&bytes))
-        {
-            commands.insert(pid, command);
-        }
-        if let Ok(cwd) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
-            cwds.insert(pid, cwd.to_string_lossy().into_owned());
-        }
-    }
-    (commands, cwds)
 }
 
 /// Parses `ps -o pid= -o command=` output: a PID, a space and the command line on each
@@ -185,19 +165,6 @@ fn hex_value(digit: u8) -> Option<u8> {
     char::from(digit)
         .to_digit(16)
         .and_then(|value| u8::try_from(value).ok())
-}
-
-/// Joins the NUL-separated arguments of `/proc/<pid>/cmdline` with spaces. `None` when
-/// there are none, as for kernel threads and exited processes.
-pub fn parse_proc_cmdline(bytes: &[u8]) -> Option<String> {
-    let arguments: Vec<_> = bytes
-        .split(|&byte| byte == 0)
-        .filter(|argument| !argument.is_empty())
-        .map(String::from_utf8_lossy)
-        .collect();
-    let command = arguments.join(" ");
-    let command = command.trim();
-    (!command.is_empty()).then(|| command.to_owned())
 }
 
 #[cfg(test)]
@@ -298,25 +265,6 @@ mod tests {
         assert_eq!(decode_lsof_escapes("/t\\tb\\r\\b\\f"), "/t\tb\r\u{8}\u{c}");
         // Bytes that aren't valid UTF-8 become U+FFFD.
         assert_eq!(decode_lsof_escapes("/a\\xff"), "/a\u{fffd}");
-    }
-
-    #[test]
-    fn proc_cmdline_arguments_are_joined_with_spaces() {
-        assert_eq!(
-            parse_proc_cmdline(b"node\0server.js\0--port\x003000\0"),
-            Some("node server.js --port 3000".to_owned())
-        );
-        // A process that rewrote its title, padding with NULs.
-        assert_eq!(
-            parse_proc_cmdline(b"nginx: master process\0\0\0\0"),
-            Some("nginx: master process".to_owned())
-        );
-        assert_eq!(parse_proc_cmdline(b""), None);
-        assert_eq!(parse_proc_cmdline(b"\0\0"), None);
-        assert_eq!(
-            parse_proc_cmdline(b"caf\xc3\xa9\0\xff"),
-            Some("café \u{fffd}".to_owned())
-        );
     }
 
     #[test]

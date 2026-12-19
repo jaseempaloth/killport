@@ -8,7 +8,7 @@
 //! first on killport's PATH.
 
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -88,10 +88,10 @@ impl Listener {
         Self::spawn(command, "1")
     }
 
-    /// A listener run from a copy of this test binary named `docker-proxy`, so killport
-    /// sees Docker's port forwarder.
-    fn start_as_docker_proxy(dir: &Path) -> Self {
-        let copy = dir.join("docker-proxy");
+    /// A listener run from a copy of this test binary named `com.docker.backend`, so
+    /// killport sees Docker Desktop's port forwarder.
+    fn start_as_docker_forwarder(dir: &Path) -> Self {
+        let copy = dir.join("com.docker.backend");
         fs::copy(std::env::current_exe().expect("test binary path"), &copy)
             .expect("copy the test binary");
         Self::spawn(StdCommand::new(copy), "1")
@@ -102,7 +102,7 @@ impl Listener {
     }
 
     fn spawn(mut command: StdCommand, mode: &str) -> Self {
-        command
+        let mut child = command
             .args([
                 "--exact",
                 "listener_helper",
@@ -112,20 +112,9 @@ impl Listener {
             .env(HELPER_ENV, mode)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        // On Linux, starting a program that was just copied can fail with "Text file busy":
-        // a process that another test thread forks at that moment briefly holds the copy's
-        // write handle, until it starts its own program. The handle goes away, so retry.
-        let mut tries = 0;
-        let mut child = loop {
-            match command.spawn() {
-                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && tries < 50 => {
-                    tries += 1;
-                    thread::sleep(Duration::from_millis(20));
-                }
-                result => break result.expect("start the listener"),
-            }
-        };
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the listener");
         // The test harness prints `test listener_helper ... ` without a newline first, so
         // the marker is looked for anywhere in a line. Reading happens on a thread so a
         // listener that never reports fails the test instead of hanging it.
@@ -414,7 +403,7 @@ impl FakeDocker {
 
     fn start(test: &str, ps: Ps) -> Self {
         let dir = ScratchDir::new(test);
-        let listener = Listener::start_as_docker_proxy(&dir.0);
+        let listener = Listener::start_as_docker_forwarder(&dir.0);
 
         let ps_answer = match ps {
             Ps::ListsTheContainer => format!(
@@ -446,7 +435,7 @@ impl FakeDocker {
     }
 
     /// killport with the fake `docker` first on PATH, followed by the system directories
-    /// that hold `lsof`, `netstat`, `ss` and `sh`.
+    /// that hold `lsof`, `ps` and `sh`.
     fn killport(&self) -> Command {
         let mut command = killport();
         command.env(
@@ -561,7 +550,7 @@ fn a_stopped_docker_daemon_is_not_an_error() {
     assert!(
         json[0]["process"]
             .as_str()
-            .is_some_and(|process| process.starts_with("docker-pr")),
+            .is_some_and(|process| process.starts_with("com.docke")),
         "{json}"
     );
     assert_eq!(json[0]["container"], serde_json::Value::Null);

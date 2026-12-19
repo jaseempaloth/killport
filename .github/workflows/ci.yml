@@ -8,14 +8,9 @@ on:
 
 jobs:
   check:
-    name: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # macOS runs the lsof path; Linux also runs the netstat/ss fallback when lsof
-        # finds nothing.
-        os: [macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    name: macos-latest
+    # killport supports macOS only.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable

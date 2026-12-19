@@ -1,4 +1,4 @@
-//! Running another program (`lsof`, `netstat`, `ss` or `docker`) without a shell, with a
+//! Running another program (`lsof`, `ps` or `docker`) without a shell, with a
 //! time limit.
 
 use std::io::{self, Read};

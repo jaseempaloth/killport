@@ -458,7 +458,11 @@ mod tests {
     #[test]
     fn docker_ports_stop_their_container() {
         // Port 80 too: a container publishing a privileged port is still a container.
-        for (port, process) in [(5432, "com.docke"), (80, "com.docke"), (8080, "docker-pr")] {
+        for (port, process) in [
+            (5432, "com.docke"),
+            (80, "com.docke"),
+            (8080, "com.docker.backend"),
+        ] {
             let ports = vec![docker_entry(port, process, Some("web-postgres-1"))];
             let container = ports[0].container.as_ref().expect("has a container");
 

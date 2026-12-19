@@ -1,5 +1,4 @@
-//! End-to-end checks of the `killport` binary. Tests that scan run the real `lsof`
-//! (or `netstat`/`ss` on Linux).
+//! End-to-end checks of the `killport` binary. Tests that scan run the real `lsof`.
 
 use assert_cmd::Command;
 use predicates::prelude::*;
