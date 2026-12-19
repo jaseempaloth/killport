@@ -97,16 +97,25 @@ fn kill_from_menu(ports: &[PortEntry], theme: &Theme) {
         return;
     }
 
-    let label = safety::classify(target.port, &target.process);
-    if label.level() != Level::Normal {
-        let reason = printable(&label.reason(&target.process));
-        if !confirm(&format!("{reason} Continue anyway?")) {
-            anstream::println!("\n  {}\n", paint(theme.muted, "Left process running."));
-            return;
-        }
+    if let Some(reason) = second_question_reason(&action)
+        && !confirm(&format!("{} Continue anyway?", printable(&reason)))
+    {
+        anstream::println!("\n  {}\n", paint(theme.muted, "Left process running."));
+        return;
     }
 
     kill::perform(&action, false, true, theme);
+}
+
+/// Why to ask a second time before signalling a process that isn't a common dev server.
+/// `None` for a dev server, and for stopping a container: the first question already
+/// says that the container is stopped, not Docker.
+fn second_question_reason(action: &Action) -> Option<String> {
+    let Action::Signal(target) = action else {
+        return None;
+    };
+    let label = safety::classify(target.port, &target.process);
+    (label.level() != Level::Normal).then(|| label.reason(&target.process))
 }
 
 /// A yes/no question defaulting to no. Esc, Ctrl-C or a failed prompt count as no.
@@ -134,6 +143,48 @@ pub fn parse_row(input: &str, count: usize) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::docker::Container;
+    use crate::ports::{Protocol, State, UNKNOWN};
+
+    fn entry(port: u16, process: &str) -> PortEntry {
+        PortEntry {
+            protocol: Protocol::Tcp,
+            local_address: "127.0.0.1".to_owned(),
+            port,
+            pid: 42,
+            process: process.to_owned(),
+            user: "dev".to_owned(),
+            state: State::Listen,
+            command: UNKNOWN.to_owned(),
+            cwd: UNKNOWN.to_owned(),
+            container: None,
+        }
+    }
+
+    #[test]
+    fn only_non_dev_processes_get_a_second_question() {
+        let node = entry(3000, "node");
+        let unknown = entry(3000, "redis-server");
+        assert_eq!(second_question_reason(&Action::Signal(&node)), None);
+        assert_eq!(
+            second_question_reason(&Action::Signal(&unknown)).as_deref(),
+            Some("Unknown process. Check the PID before killing it.")
+        );
+    }
+
+    #[test]
+    fn stopping_a_container_asks_once() {
+        let target = entry(18080, "com.docker.backend");
+        let container = Container {
+            id: "abc".to_owned(),
+            name: "kp-test".to_owned(),
+        };
+        let action = Action::StopContainer {
+            target: &target,
+            container: &container,
+        };
+        assert_eq!(second_question_reason(&action), None);
+    }
 
     #[test]
     fn row_numbers_are_one_based() {

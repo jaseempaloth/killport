@@ -121,7 +121,7 @@ killport --json | jq '.[].port'
 
 Run `killport` in a terminal. After the table comes a menu:
 
-1. **Kill a port:** type the row number, then confirm. The question names the process, its folder and the port, such as `Kill node (PID 42019) in ~/Developer/shop-web on port :3000?`. Processes not labelled `dev` ask for a second confirmation with the reason. A `docker` row asks to stop its container instead.
+1. **Kill a port:** type the row number, then confirm. The question names the process, its folder and the port, such as `Kill node (PID 42019) in ~/Developer/shop-web on port :3000?`. Processes not labelled `dev` ask for a second confirmation with the reason. A `docker` row asks once, to stop its container instead.
 2. **Rescan:** clears the screen and scans again.
 3. **Exit:** the default. Esc and Ctrl-C also leave the menu.
 
