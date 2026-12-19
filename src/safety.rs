@@ -27,14 +27,16 @@ const SYSTEM_PROCESSES: [&str; 15] = [
 ];
 
 /// Parts of app helper process names, matched anywhere in the lowercased name.
-const APP_SUPPORT_PATTERNS: [&str; 7] = [
+const APP_SUPPORT_PATTERNS: [&str; 9] = [
     "antigravi",
+    "claude",
     "code helper",
     "electron",
     "firefox",
     "google",
     "language_",
     "safari",
+    "t3 code",
 ];
 
 /// Starts of development server process names, matched against the start of the
@@ -181,6 +183,8 @@ mod tests {
         assert_eq!(classify(9222, "Google"), Label::App);
         assert_eq!(classify(54764, "language_server_macos_arm"), Label::App);
         assert_eq!(classify(56920, "Code Helper (Plugin)"), Label::App);
+        assert_eq!(classify(53947, "claude"), Label::App);
+        assert_eq!(classify(3773, "T3 Code (Beta)"), Label::App);
         assert_eq!(Label::App.level(), Level::Caution);
     }
 

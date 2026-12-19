@@ -238,7 +238,7 @@ killport [options]
 | Label | Meaning | `--kill` without `--allow-protected` |
 |-------|---------|-------------------------------------|
 | `dev` | Name starts with a common dev server (`node`, `python`, `java`, `ruby`, `php`, `deno`, `bun`, `cargo`, `go`, `rails`, `vite`) | Kills |
-| `app` | An app helper (browsers, Electron, editor helpers) | Kills |
+| `app` | An app or app helper (browsers, Electron, editor helpers, Claude Code, T3 Code) | Kills |
 | `check` | Unknown process | Kills |
 | `docker` | Docker Desktop's port forwarder (`com.docker.backend`), on any port | Stops the container; refuses if no container was found, even with `--allow-protected` |
 | `system` | A known macOS system service, such as AirPlay Receiver on ports 5000 and 7000 | Refuses |
