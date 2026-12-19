@@ -30,14 +30,14 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 ├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
 │ 2    │ :5000    │ 604      │ AirPlay Receiver     │ dev          │ 0.0.0.0            │ TCP    │ system   │
 ├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
-│ 3    │ :5432    │ 789      │ postgres             │ postgres     │ 0.0.0.0            │ TCP    │ check    │
+│ 3    │ :5432    │ 789      │ postgres             │ postgres     │ 0.0.0.0            │ TCP    │ db       │
 │      │ -                                                                                                  │
 ├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
 │ 4    │ :8080    │ 12911    │ java                 │ dev          │ 0.0.0.0            │ TCP    │ dev      │
 │      │ ~/Developer/orders-api                                                                             │
 └──────┴────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-  ℹ system/priv are protected · app/check means review before killing · 4 ports listening
+  ℹ system/priv are protected · app/db/check means review before killing · 4 ports listening
 
 ? Choose an action
   Kill a port
@@ -49,7 +49,7 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 
 - **Every listening TCP port in one table:** port, PID, process, user, address, protocol and a safety label. Process names are the program's full name (`Code Helper (Plugin)`, not `lsof`'s `Code\x20H`). The USER column shows only when some port belongs to another user; otherwise PROCESS gets its room. Narrow terminals get a compact view.
 - **Which project is it?** Under each row is the folder the process runs in, so two `node` servers are easy to tell apart. Rows where it would say nothing have no folder line: system services and app helpers running in `/`, and Docker container rows. `--json` adds the full command line.
-- **Safety labels:** each process is marked `dev`, `app`, `check`, `docker`, `system` or `priv`, so a dev server is easy to tell apart from a system service.
+- **Safety labels:** each process is marked `dev`, `app`, `db`, `check`, `docker`, `system` or `priv`, so a dev server is easy to tell apart from a database or a system service.
 - **Docker-aware:** a port a container publishes shows the container's name, and killing it stops that container with `docker stop`, not Docker itself.
 - **Interactive menu:** pick a row, confirm, and killport stops it. Anything that isn't a known dev server asks a second time.
 - **Scriptable:** `--kill <port>` kills without a menu, `--json` prints machine-readable output, and exit codes tell scripts what happened.
@@ -239,6 +239,7 @@ killport [options]
 |-------|---------|-------------------------------------|
 | `dev` | Name starts with a common dev server (`node`, `python`, `java`, `ruby`, `php`, `deno`, `bun`, `cargo`, `go`, `rails`, `vite`) | Kills |
 | `app` | An app or app helper (browsers, Electron, editor helpers, Claude Code, T3 Code) | Kills |
+| `db` | A database server: `postgres`, `mysqld`, `mariadbd`, `redis-server`, `valkey-server`, `mongod`, `mongos`, `memcached`, `clickhouse`, `cockroach` | Kills |
 | `check` | Unknown process | Kills |
 | `docker` | Docker Desktop's port forwarder (`com.docker.backend`), on any port | Stops the container; refuses if no container was found, even with `--allow-protected` |
 | `system` | A known macOS system service, such as AirPlay Receiver on ports 5000 and 7000 | Refuses |

@@ -425,17 +425,23 @@ fn shown_name(entry: &PortEntry) -> &str {
         .map_or(&entry.process, |container| &container.name)
 }
 
-/// The labels the footer lists as "review first". `docker` is named only when a Docker
-/// port is shown, so the footer for other lists stays as it was.
-fn caution_labels(ports: &[PortEntry]) -> &'static str {
-    let any_docker = ports
-        .iter()
-        .any(|entry| safety::classify(entry.port, &entry.process) == Label::Docker);
-    if any_docker {
-        "app/check/docker"
-    } else {
-        "app/check"
+/// The labels the footer lists as "review first". `db` and `docker` are named only when
+/// such a port is shown, so the footer for other lists stays as it was.
+fn caution_labels(ports: &[PortEntry]) -> String {
+    let shown = |label| {
+        ports
+            .iter()
+            .any(|entry| safety::classify(entry.port, &entry.process) == label)
+    };
+    let mut labels = vec!["app"];
+    if shown(Label::Db) {
+        labels.push("db");
     }
+    labels.push("check");
+    if shown(Label::Docker) {
+        labels.push("docker");
+    }
+    labels.join("/")
 }
 
 /// One table cell: the text cut to fit, padded to the column width with one space each side.
@@ -634,6 +640,30 @@ mod tests {
             plain(&output),
             include_str!("../tests/fixtures/ports-120.txt")
         );
+    }
+
+    #[test]
+    fn databases_are_labelled_db_and_named_in_the_footer() {
+        let mut ports = sample_ports();
+        let without_db = plain(&render_ports(&ports, 120, HOME, None, &Theme::new(true)));
+        assert!(without_db.contains("app/check means"), "{without_db}");
+
+        ports[1].process = "postgres".to_owned();
+        for columns in [60, 96, 120] {
+            let output = plain(&render_ports(
+                &ports,
+                columns,
+                HOME,
+                None,
+                &Theme::new(true),
+            ));
+            assert!(output.contains("app/db/check"), "{columns}: {output}");
+            let row = output
+                .lines()
+                .find(|line| line.contains("postgres"))
+                .unwrap_or_else(|| panic!("{columns}: no postgres row"));
+            assert!(row.trim_end_matches(['│', ' ']).ends_with("db"), "{row}");
+        }
     }
 
     #[test]

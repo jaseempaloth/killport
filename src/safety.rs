@@ -39,6 +39,22 @@ const APP_SUPPORT_PATTERNS: [&str; 9] = [
     "t3 code",
 ];
 
+/// Database servers, by their full lowercased program name. Whole names, so a client such
+/// as `mongosh` is not taken for the `mongos` server.
+const DATABASE_PROCESSES: [&str; 11] = [
+    "clickhouse",
+    "clickhouse-server",
+    "cockroach",
+    "mariadbd",
+    "memcached",
+    "mongod",
+    "mongos",
+    "mysqld",
+    "postgres",
+    "redis-server",
+    "valkey-server",
+];
+
 /// Starts of development server process names, matched against the start of the
 /// lowercased name only, so `mongod` does not count as `go`.
 const DEV_PROCESS_PREFIXES: [&str; 11] = [
@@ -68,6 +84,8 @@ pub enum Label {
     System,
     /// An app helper process, not a dev server.
     App,
+    /// A database server. Killing it drops every open connection.
+    Db,
     /// A common development server.
     Dev,
     /// Anything else.
@@ -81,6 +99,7 @@ impl Label {
             Self::Priv => "priv",
             Self::System => "system",
             Self::App => "app",
+            Self::Db => "db",
             Self::Dev => "dev",
             Self::Check => "check",
         }
@@ -90,7 +109,7 @@ impl Label {
         match self {
             Self::Priv | Self::System => Level::Protected,
             // Not protected: killport never signals Docker itself, only stops one container.
-            Self::Docker | Self::App | Self::Check => Level::Caution,
+            Self::Docker | Self::App | Self::Db | Self::Check => Level::Caution,
             Self::Dev => Level::Normal,
         }
     }
@@ -106,16 +125,19 @@ impl Label {
             Self::Priv => "Privileged ports usually belong to system services.".to_owned(),
             Self::System => format!("{process} looks like a macOS system service."),
             Self::App => format!("{process} looks like an app support process, not a dev server."),
+            Self::Db => {
+                format!("{process} looks like a database. Killing it drops its open connections.")
+            }
             Self::Dev => "Common development server process.".to_owned(),
             Self::Check => "Unknown process. Check the PID before killing it.".to_owned(),
         }
     }
 }
 
-/// Whether `name` is the system service `system`: the whole name, or lsof's 9-character
+/// Whether `name` is the known program `known`: the whole name, or lsof's 9-character
 /// cut of it (`controlce` for `controlcenter`, `airplay r` for `airplay receiver`).
-fn is_system_name(name: &str, system: &str) -> bool {
-    name == system || (name.chars().count() == LSOF_NAME_LENGTH && system.starts_with(name))
+fn is_known_name(name: &str, known: &str) -> bool {
+    name == known || (name.chars().count() == LSOF_NAME_LENGTH && known.starts_with(name))
 }
 
 /// Labels the process on a port. The first matching rule wins.
@@ -131,7 +153,7 @@ pub fn classify(port: u16, process: &str) -> Label {
         Label::Priv
     } else if SYSTEM_PROCESSES
         .iter()
-        .any(|system| is_system_name(&name, system))
+        .any(|system| is_known_name(&name, system))
     {
         Label::System
     } else if APP_SUPPORT_PATTERNS
@@ -139,6 +161,11 @@ pub fn classify(port: u16, process: &str) -> Label {
         .any(|pattern| name.contains(pattern))
     {
         Label::App
+    } else if DATABASE_PROCESSES
+        .iter()
+        .any(|database| is_known_name(&name, database))
+    {
+        Label::Db
     } else if DEV_PROCESS_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -200,15 +227,7 @@ mod tests {
 
     #[test]
     fn dev_names_must_start_the_process_name() {
-        for process in [
-            "mongod",
-            "mongos",
-            "hugo",
-            "django",
-            "argocd",
-            "algolia",
-            "ubuntu-advantage",
-        ] {
+        for process in ["hugo", "django", "argocd", "algolia", "ubuntu-advantage"] {
             assert_eq!(classify(27017, process), Label::Check, "{process}");
         }
     }
@@ -224,8 +243,32 @@ mod tests {
     }
 
     #[test]
+    fn databases_get_their_own_label() {
+        for (port, process) in [
+            (5432, "postgres"),
+            (3306, "mysqld"),
+            (3306, "mariadbd"),
+            (6379, "redis-server"),
+            (6379, "valkey-server"),
+            (27017, "mongod"),
+            (27017, "mongos"),
+            (11211, "memcached"),
+            (8123, "clickhouse-server"),
+            (26257, "cockroach"),
+            (6379, "redis-ser"),
+        ] {
+            assert_eq!(classify(port, process), Label::Db, "{process}");
+        }
+        // Clients and tools that share a database's name do not listen as the database.
+        for process in ["mongosh", "redis-cli", "mysql", "mysqld_safe", "psql"] {
+            assert_ne!(classify(5432, process), Label::Db, "{process}");
+        }
+        assert_eq!(Label::Db.level(), Level::Caution);
+    }
+
+    #[test]
     fn unknown_processes_need_checking() {
-        assert_eq!(classify(6379, "redis-server"), Label::Check);
+        assert_eq!(classify(8080, "nginx"), Label::Check);
         assert_eq!(Label::Check.level(), Level::Caution);
     }
 
@@ -242,6 +285,10 @@ mod tests {
         assert_eq!(
             Label::Priv.reason("nginx"),
             "Privileged ports usually belong to system services."
+        );
+        assert_eq!(
+            Label::Db.reason("postgres"),
+            "postgres looks like a database. Killing it drops its open connections."
         );
         assert_eq!(
             Label::Dev.reason("node"),

@@ -164,7 +164,7 @@ mod tests {
     #[test]
     fn only_non_dev_processes_get_a_second_question() {
         let node = entry(3000, "node");
-        let unknown = entry(3000, "redis-server");
+        let unknown = entry(3000, "nginx");
         assert_eq!(second_question_reason(&Action::Signal(&node)), None);
         assert_eq!(
             second_question_reason(&Action::Signal(&unknown)).as_deref(),
