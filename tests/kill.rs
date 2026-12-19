@@ -8,7 +8,7 @@
 //! first on killport's PATH.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -102,7 +102,7 @@ impl Listener {
     }
 
     fn spawn(mut command: StdCommand, mode: &str) -> Self {
-        let mut child = command
+        command
             .args([
                 "--exact",
                 "listener_helper",
@@ -112,9 +112,20 @@ impl Listener {
             .env(HELPER_ENV, mode)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start the listener");
+            .stderr(Stdio::null());
+        // On Linux, starting a program that was just copied can fail with "Text file busy":
+        // a process that another test thread forks at that moment briefly holds the copy's
+        // write handle, until it starts its own program. The handle goes away, so retry.
+        let mut tries = 0;
+        let mut child = loop {
+            match command.spawn() {
+                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                    tries += 1;
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => break result.expect("start the listener"),
+            }
+        };
         // The test harness prints `test listener_helper ... ` without a newline first, so
         // the marker is looked for anywhere in a line. Reading happens on a thread so a
         // listener that never reports fails the test instead of hanging it.
