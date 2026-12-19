@@ -7,6 +7,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 
 use crate::command;
+use crate::context::decode_lsof_escapes;
 use crate::docker::Container;
 
 /// How long `lsof` may run before it is stopped.
@@ -24,11 +25,13 @@ pub struct PortEntry {
     pub local_address: String,
     pub port: u16,
     pub pid: u32,
+    /// The program's name: lsof's 9-character cut from the scan, replaced with the full
+    /// file name by [`crate::context::add_context`] when it can read it.
     pub process: String,
     pub user: String,
     pub state: State,
-    /// The full command line, which `lsof` cuts to 9 characters in `process`. Filled in
-    /// by [`crate::context::add_context`]; `-` until then or when it can't be read.
+    /// The full command line. Filled in by [`crate::context::add_context`]; `-` until
+    /// then or when it can't be read.
     pub command: String,
     /// The working directory: usually the project folder of a dev server. Filled in by
     /// [`crate::context::add_context`]; `-` until then or when it can't be read.
@@ -158,7 +161,7 @@ pub fn parse_lsof_output(output: &str) -> Vec<PortEntry> {
             local_address,
             port,
             pid,
-            process: parts[0].to_owned(),
+            process: decode_lsof_name(parts[0]),
             user: parts[2].to_owned(),
             state: State::Listen,
             command: UNKNOWN.to_owned(),
@@ -168,6 +171,21 @@ pub fn parse_lsof_output(output: &str) -> Vec<PortEntry> {
     }
 
     dedupe_and_sort(entries)
+}
+
+/// Decodes lsof's COMMAND column, which writes a space as `\x20` and cuts the name to 9
+/// characters, sometimes in the middle of an escape (`AirPlay\x2`). The cut escape is
+/// dropped. [`crate::context::add_context`] later replaces the name with the full one when
+/// it can read it.
+fn decode_lsof_name(name: &str) -> String {
+    let cut = name
+        .rfind('\\')
+        .filter(|&at| {
+            let escape = &name[at..];
+            escape == "\\" || (escape.starts_with("\\x") && escape.len() < 4)
+        })
+        .map_or(name, |at| &name[..at]);
+    decode_lsof_escapes(cut)
 }
 
 /// Splits `address:port`, normalising the address with [`normalize_address`].
@@ -272,6 +290,18 @@ ruby      30 dev   5u  IPv4 0x3        0t0  TCP 127.0.0.1:4000 (LISTEN)
                 entry(Protocol::Tcp6, "::1", 8080, 20, "java", "dev"),
             ]
         );
+    }
+
+    #[test]
+    fn lsof_names_are_decoded() {
+        assert_eq!(decode_lsof_name("Code\\x20H"), "Code H");
+        assert_eq!(decode_lsof_name("T3\\x20Cod"), "T3 Cod");
+        assert_eq!(decode_lsof_name("AirPlay\\x2"), "AirPlay");
+        assert_eq!(decode_lsof_name("AirPlay\\x"), "AirPlay");
+        assert_eq!(decode_lsof_name("AirPlay\\"), "AirPlay");
+        assert_eq!(decode_lsof_name("node"), "node");
+        // A control character stays one; the display shows it as `?`.
+        assert_eq!(decode_lsof_name("evil\\x1b"), "evil\u{1b}");
     }
 
     #[test]

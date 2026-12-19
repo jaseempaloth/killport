@@ -193,7 +193,7 @@ killport --json
     "localAddress": "127.0.0.1",
     "port": 5432,
     "pid": 11684,
-    "process": "com.docke",
+    "process": "com.docker.backend",
     "user": "dev",
     "state": "LISTEN",
     "command": "/Applications/Docker.app/Contents/MacOS/com.docker.backend services",
@@ -203,7 +203,7 @@ killport --json
 ]
 ```
 
-`command` is the full command line, which `process` cuts to 9 characters, and `cwd` is the folder the process runs in, as a full path. Either one is `-` when killport can't read it: the process belongs to another user (try `sudo`) or exited during the scan. The first seven keys are the same as in v1.0.0.
+`process` is the program's file name, `command` is the full command line, and `cwd` is the folder the process runs in, as a full path. Either one is `-` when killport can't read it: the process belongs to another user (try `sudo`) or exited during the scan. The first seven keys are the same as in v1.0.0, except that `process` now holds the full program name instead of `lsof`'s 9-character cut.
 
 `container` is the name of the Docker container that publishes the port, or `null` when the port isn't Docker's or no container was found. `pid` and `process` stay those of the listening process, Docker's port forwarder.
 
@@ -242,7 +242,7 @@ killport [options]
 | `app` | An app helper (browsers, Electron, editor helpers) | Kills |
 | `check` | Unknown process | Kills |
 | `docker` | Docker Desktop's port forwarder (`com.docker.backend`), on any port | Stops the container; refuses if no container was found, even with `--allow-protected` |
-| `system` | A known macOS system service | Refuses |
+| `system` | A known macOS system service, such as AirPlay Receiver on ports 5000 and 7000 | Refuses |
 | `priv` | Port below 1024 | Refuses |
 
 In the menu, everything except `dev` asks for a second confirmation.
@@ -274,12 +274,14 @@ docker ps --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Ports}}'
 
 and matches each Docker port to the container that publishes it, by port number and address (`*`, `::` and `0.0.0.0` all count as every address). A port it can't match to exactly one container gets no container, so a process that only looks like Docker can't make killport stop one.
 
-Then it reads the full command line and working directory of the processes it found. It runs these two at the same time, each once for all the PIDs:
+Then it reads the full command line, working directory and program of the processes it found. It runs these two at the same time, each once for all the PIDs:
 
 ```
 ps -ww -o pid= -o command= -p <pid,pid,...>
-lsof -a -d cwd -Fpn -p <pid,pid,...>
+lsof -a -d cwd,txt -Fpfn -p <pid,pid,...>
 ```
+The program's file name (the first `txt` file `lsof` lists) replaces the 9-character name from the scan, but only when it starts with that name. It is the program the process runs, not a title the process gave itself, so a `node` server that renames itself still shows as `node` and keeps its `dev` label.
+
 
 A value it can't read shows as `-`; it never stops the scan.
 
@@ -336,17 +338,19 @@ The process belongs to another user or to the system:
 sudo killport --kill 80
 ```
 
-### Ports show `ControlCe` as the process name
+### Ports 5000 and 7000 show `AirPlay Receiver`
 
-That's macOS **Control Center**, which uses ports 5000 and 7000 for AirPlay Receiver. You can turn it off in **System Settings → General → AirDrop & Handoff → AirPlay Receiver**.
+That's macOS **AirPlay Receiver** (Control Center on older macOS versions). killport labels it `system` and won't kill it without `--allow-protected`; macOS would start it again anyway. To free the ports, turn it off in **System Settings → General → AirDrop & Handoff → AirPlay Receiver**.
 
-### A port shows `com.docke` or `docker-pr`
+### A port shows `com.docker.backend`
 
 That's Docker forwarding a port to a container. With the `docker` command installed and the daemon running, killport shows the container's name instead. See [Docker containers](#docker-containers).
 
-### Process names are cut short
+### Several processes are just `node`
 
-`lsof` shortens command names to about 9 characters (`language_` instead of `language_server`, `python3.1` instead of `python3.14`), and many dev servers run as plain `node` or `python3`. The folder under each row shows which project a process belongs to, and `killport --json` has the full command line in `command`: a `node` on port 3000 may turn out to be `next-server (v16.4.2)`. `--process` searches both, so `killport --process next` finds it.
+Many dev servers run as plain `node` or `python3`. The folder under each row shows which project a process belongs to, and `killport --json` has the full command line in `command`: a `node` on port 3000 may turn out to be `next-server (v16.4.2)`. `--process` searches both, so `killport --process next` finds it.
+
+A name is cut to `lsof`'s 9 characters only when killport can't read the program, for example another user's process without `sudo`.
 
 ### The folder shows `-`
 

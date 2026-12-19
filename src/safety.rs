@@ -2,13 +2,19 @@
 
 use crate::docker;
 
-/// macOS system services, matched against the whole lowercased process name.
-const SYSTEM_PROCESSES: [&str; 14] = [
+/// How many characters lsof keeps of a process name. A name of this length may be lsof's
+/// cut, used when the full name could not be read.
+const LSOF_NAME_LENGTH: usize = 9;
+
+/// macOS system services, by their full lowercased program name. AirPlay Receiver holds
+/// ports 5000 and 7000; on older macOS versions ControlCenter did.
+const SYSTEM_PROCESSES: [&str; 15] = [
+    "airplay receiver",
     "airplayxpchelper",
     "apsd",
     "bluetoothd",
     "configd",
-    "controlce",
+    "controlcenter",
     "coreaudiod",
     "distnoted",
     "identityservicesd",
@@ -104,6 +110,12 @@ impl Label {
     }
 }
 
+/// Whether `name` is the system service `system`: the whole name, or lsof's 9-character
+/// cut of it (`controlce` for `controlcenter`, `airplay r` for `airplay receiver`).
+fn is_system_name(name: &str, system: &str) -> bool {
+    name == system || (name.chars().count() == LSOF_NAME_LENGTH && system.starts_with(name))
+}
+
 /// Labels the process on a port. The first matching rule wins.
 ///
 /// Docker comes first: a container publishing port 80 is still a container, and the
@@ -115,7 +127,10 @@ pub fn classify(port: u16, process: &str) -> Label {
         Label::Docker
     } else if port < 1024 {
         Label::Priv
-    } else if SYSTEM_PROCESSES.contains(&name.as_str()) {
+    } else if SYSTEM_PROCESSES
+        .iter()
+        .any(|system| is_system_name(&name, system))
+    {
         Label::System
     } else if APP_SUPPORT_PATTERNS
         .iter()
@@ -145,8 +160,19 @@ mod tests {
 
     #[test]
     fn known_macos_services_are_protected() {
-        assert_eq!(classify(5000, "ControlCe"), Label::System);
-        assert_eq!(classify(64314, "rapportd"), Label::System);
+        for process in [
+            "AirPlay Receiver",
+            "AirPlay R",
+            "ControlCenter",
+            "ControlCe",
+            "rapportd",
+        ] {
+            assert_eq!(classify(5000, process), Label::System, "{process}");
+        }
+        // A short name is lsof's cut only at exactly 9 characters.
+        for process in ["AirPlay", "Control", "rapport", "ControlCenterX"] {
+            assert_ne!(classify(5000, process), Label::System, "{process}");
+        }
         assert_eq!(Label::System.level(), Level::Protected);
     }
 
@@ -154,6 +180,7 @@ mod tests {
     fn app_support_processes_need_caution() {
         assert_eq!(classify(9222, "Google"), Label::App);
         assert_eq!(classify(54764, "language_server_macos_arm"), Label::App);
+        assert_eq!(classify(56920, "Code Helper (Plugin)"), Label::App);
         assert_eq!(Label::App.level(), Level::Caution);
     }
 

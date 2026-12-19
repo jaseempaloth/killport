@@ -1,6 +1,7 @@
-//! The full command line and working directory of each listening process, so a `node`
-//! on port 3000 can be told apart from another `node`: `lsof` cuts process names to 9
-//! characters, and many dev servers run as plain `node` or `python3`.
+//! The full name, command line and working directory of each listening process. `lsof`
+//! cuts process names to 9 characters (`Code\x20H` for `Code Helper (Plugin)`), and many
+//! dev servers run as plain `node` or `python3`, so the command line and folder are what
+//! tell them apart.
 //!
 //! It asks `ps` and `lsof` once each for every PID. Anything that can't be read
 //! (another user's process, one that has exited, a tool that fails or times out) stays
@@ -18,10 +19,22 @@ use crate::ports::PortEntry;
 /// slow, the ports are shown without them.
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Command lines and working directories, by PID.
-type Context = (HashMap<u32, String>, HashMap<u32, String>);
+/// What `ps` and `lsof` found, by PID.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Context {
+    commands: HashMap<u32, String>,
+    files: Files,
+}
 
-/// Fills in `command` and `cwd` for every entry it can. The rest keep `-`.
+/// The working directory and executable of each process, from `lsof -d cwd,txt`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Files {
+    pub cwds: HashMap<u32, String>,
+    pub executables: HashMap<u32, String>,
+}
+
+/// Fills in `command` and `cwd` for every entry it can, and replaces the cut `process`
+/// name with the executable's full file name. The rest keep what they had.
 pub fn add_context(entries: &mut [PortEntry]) {
     if entries.is_empty() {
         return;
@@ -30,18 +43,35 @@ pub fn add_context(entries: &mut [PortEntry]) {
     pids.sort_unstable();
     pids.dedup();
 
-    let (commands, cwds) = match std::env::consts::OS {
+    let context = match std::env::consts::OS {
         "macos" => read_with_ps_and_lsof(&pids),
         _ => Context::default(),
     };
     for entry in entries {
-        if let Some(command) = commands.get(&entry.pid) {
+        if let Some(command) = context.commands.get(&entry.pid) {
             entry.command.clone_from(command);
         }
-        if let Some(cwd) = cwds.get(&entry.pid) {
+        if let Some(cwd) = context.files.cwds.get(&entry.pid) {
             entry.cwd.clone_from(cwd);
         }
+        if let Some(name) = context
+            .files
+            .executables
+            .get(&entry.pid)
+            .and_then(|path| full_name(path, &entry.process))
+        {
+            entry.process = name;
+        }
     }
+}
+
+/// The file name of `executable` when it starts with `short`, the name lsof showed. The
+/// executable is the program the process runs, not a title it chose for itself, so a
+/// `node` server that renames itself stays `node`. A name that doesn't start with
+/// `short` belongs to another process (the PID was reused), and is not used.
+pub fn full_name(executable: &str, short: &str) -> Option<String> {
+    let name = executable.rsplit('/').next()?;
+    (!name.is_empty() && !short.is_empty() && name.starts_with(short)).then(|| name.to_owned())
 }
 
 /// Runs `ps` and `lsof` at the same time, once each for all `pids`.
@@ -63,18 +93,19 @@ fn read_with_ps_and_lsof(pids: &[u32]) -> Context {
                 .map(|output| parse_ps_output(&output))
                 .unwrap_or_default()
         });
-        let cwds = scope.spawn(|| {
+        let files = scope.spawn(|| {
             let mut lsof = Command::new("lsof");
-            // -a: only the cwd entries of these PIDs. -F p n: one field per line.
-            lsof.args(["-a", "-d", "cwd", "-Fpn", "-p", &list]);
+            // -a: only the cwd and txt (program and library) entries of these PIDs.
+            // -F p f n: one field per line.
+            lsof.args(["-a", "-d", "cwd,txt", "-Fpfn", "-p", &list]);
             stdout_of(lsof)
-                .map(|output| parse_lsof_cwd_output(&output))
+                .map(|output| parse_lsof_files_output(&output))
                 .unwrap_or_default()
         });
-        (
-            commands.join().unwrap_or_default(),
-            cwds.join().unwrap_or_default(),
-        )
+        Context {
+            commands: commands.join().unwrap_or_default(),
+            files: files.join().unwrap_or_default(),
+        }
     })
 }
 
@@ -106,30 +137,44 @@ pub fn parse_ps_output(output: &str) -> HashMap<u32, String> {
     commands
 }
 
-/// Parses `lsof -a -d cwd -Fpn` output: a `p<PID>` line starts each process, and its
-/// `n<path>` line holds the working directory. Processes lsof can't read are missing.
-pub fn parse_lsof_cwd_output(output: &str) -> HashMap<u32, String> {
-    let mut cwds = HashMap::new();
+/// Parses `lsof -a -d cwd,txt -Fpfn` output: a `p<PID>` line starts each process, an
+/// `f<descriptor>` line starts each file, and its `n<path>` line holds the path. The
+/// `cwd` file is the working directory, and the first `txt` file is the program itself
+/// (the libraries it loads follow it). Processes lsof can't read are missing.
+pub fn parse_lsof_files_output(output: &str) -> Files {
+    let mut files = Files::default();
     let mut pid = None;
+    let mut descriptor = "";
     for line in output.lines() {
         if let Some(value) = line.strip_prefix('p') {
             pid = value.parse::<u32>().ok();
+            descriptor = "";
+        } else if let Some(value) = line.strip_prefix('f') {
+            descriptor = value;
         } else if let (Some(path), Some(pid)) = (line.strip_prefix('n'), pid) {
             // lsof can write a note, such as `(readlink: Permission denied)`, instead of
             // a path. Only absolute paths are kept.
-            if path.starts_with('/') {
-                cwds.entry(pid).or_insert_with(|| decode_lsof_escapes(path));
+            if !path.starts_with('/') {
+                continue;
             }
+            let paths = match descriptor {
+                "cwd" => &mut files.cwds,
+                "txt" => &mut files.executables,
+                _ => continue,
+            };
+            paths
+                .entry(pid)
+                .or_insert_with(|| decode_lsof_escapes(path));
         }
     }
-    cwds
+    files
 }
 
 /// Undoes lsof's escaping of names in one pass: `\\` is a backslash, `\xNN` is a byte
 /// (lsof writes every non-ASCII byte this way, so `café` arrives as `caf\xc3\xa9`), and
 /// `\b`, `\f`, `\n`, `\r` and `\t` are control characters. lsof's `^X` form for other
 /// control characters is kept as it is, because a name can contain a real `^`.
-fn decode_lsof_escapes(text: &str) -> String {
+pub(crate) fn decode_lsof_escapes(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -216,39 +261,65 @@ mod tests {
     }
 
     #[test]
-    fn parses_lsof_cwd_output_by_pid() {
-        // Captured on macOS. lsof leaves out processes it can't read, such as PID 1.
-        let output = "p646\nfcwd\nn/\np3975\nfcwd\nn/Users/dev/Developer/app\np11684\nfcwd\nn/Users/dev/Library/Containers/com.docker.docker/Data\n";
+    fn parses_lsof_cwd_and_program_by_pid() {
+        // Captured on macOS. lsof leaves out processes it can't read, such as PID 1, and
+        // lists the program before the libraries it loads.
+        let output = "p646\nfcwd\nn/\nftxt\nn/System/Library/CoreServices/AirPlay Receiver.app/Contents/MacOS/AirPlay Receiver\nftxt\nn/usr/lib/dyld\np3975\nfcwd\nn/Users/dev/Developer/app\nftxt\nn/opt/homebrew/Cellar/node/26.0.0/bin/node\n";
+
+        let files = parse_lsof_files_output(output);
 
         assert_eq!(
-            parse_lsof_cwd_output(output),
+            files.cwds,
             HashMap::from([
                 (646, "/".to_owned()),
                 (3975, "/Users/dev/Developer/app".to_owned()),
+            ])
+        );
+        assert_eq!(
+            files.executables,
+            HashMap::from([
                 (
-                    11684,
-                    "/Users/dev/Library/Containers/com.docker.docker/Data".to_owned()
+                    646,
+                    "/System/Library/CoreServices/AirPlay Receiver.app/Contents/MacOS/AirPlay Receiver"
+                        .to_owned()
                 ),
+                (3975, "/opt/homebrew/Cellar/node/26.0.0/bin/node".to_owned()),
             ])
         );
     }
 
     #[test]
-    fn lsof_notes_and_names_without_a_process_are_skipped() {
-        let output = "n/before/any/process\np12\nfcwd\nn (readlink: Permission denied)\npnot-a-pid\nn/after/a/bad/pid\np13\nfcwd\nn/ok\n";
+    fn the_full_name_must_start_with_the_name_lsof_showed() {
+        let helper = "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)";
         assert_eq!(
-            parse_lsof_cwd_output(output),
-            HashMap::from([(13, "/ok".to_owned())])
+            full_name(helper, "Code H").as_deref(),
+            Some("Code Helper (Plugin)")
         );
-        assert!(parse_lsof_cwd_output("").is_empty());
+        assert_eq!(
+            full_name("/opt/homebrew/bin/node", "node").as_deref(),
+            Some("node")
+        );
+        // Another program: the PID was reused between the two lsof runs.
+        assert_eq!(full_name("/usr/bin/ssh", "node"), None);
+        assert_eq!(full_name("/usr/bin/", "node"), None);
+        assert_eq!(full_name("/usr/bin/node", ""), None);
+    }
+
+    #[test]
+    fn lsof_notes_and_names_without_a_process_are_skipped() {
+        let output = "n/before/any/process\np12\nfcwd\nn (readlink: Permission denied)\npnot-a-pid\nfcwd\nn/after/a/bad/pid\np13\nn/no/descriptor\nfmem\nn/a/library\nfcwd\nn/ok\n";
+        let files = parse_lsof_files_output(output);
+        assert_eq!(files.cwds, HashMap::from([(13, "/ok".to_owned())]));
+        assert!(files.executables.is_empty());
+        assert_eq!(parse_lsof_files_output(""), Files::default());
     }
 
     #[test]
     fn lsof_escapes_are_decoded() {
         // Captured on macOS for folders named `café ⚓ dir`, `back\x41slash` and one
         // holding newlines.
-        let output = "p1\nn/tmp/caf\\xc3\\xa9 \\xe2\\x9a\\x93 dir\np2\nn/tmp/back\\\\x41slash\np3\nn/tmp/evil\\np1\\nn/fake\n";
-        let cwds = parse_lsof_cwd_output(output);
+        let output = "p1\nfcwd\nn/tmp/caf\\xc3\\xa9 \\xe2\\x9a\\x93 dir\np2\nfcwd\nn/tmp/back\\\\x41slash\np3\nfcwd\nn/tmp/evil\\np1\\nn/fake\n";
+        let cwds = parse_lsof_files_output(output).cwds;
 
         assert_eq!(cwds[&1], "/tmp/café ⚓ dir");
         assert_eq!(cwds[&2], "/tmp/back\\x41slash");
@@ -276,7 +347,7 @@ mod tests {
             local_address: "127.0.0.1".to_owned(),
             port: 1,
             pid: std::process::id(),
-            process: "killport".to_owned(),
+            process: "kill".to_owned(),
             user: UNKNOWN.to_owned(),
             state: State::Listen,
             command: UNKNOWN.to_owned(),
@@ -296,5 +367,6 @@ mod tests {
             .and_then(std::fs::canonicalize)
             .expect("current directory");
         assert_eq!(entries[0].cwd, cwd.to_string_lossy());
+        assert_eq!(entries[0].process, name);
     }
 }
