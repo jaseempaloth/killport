@@ -63,7 +63,7 @@ pub struct Cli {
     #[arg(short, long, requires = "kill")]
     pub force: bool,
 
-    /// Kill a range without asking first, use with --kill
+    /// Kill a range or an unknown process without asking first, use with --kill
     #[arg(short, long, requires = "kill")]
     pub yes: bool,
 

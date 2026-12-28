@@ -3,7 +3,7 @@
 //! [`action_for`] decides what killing an entry means; [`perform`] carries it out. A
 //! port owned by Docker's port forwarder stops its container and never signals Docker.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -14,9 +14,9 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 
 use crate::cli::Cli;
-use crate::display::{Theme, in_folder, paint, paint_prompt, printable, start_spinner};
+use crate::display::{Theme, in_folder, paint, paint_prompt, printable, start_spinner, truncate};
 use crate::docker::{self, Container};
-use crate::ports::PortEntry;
+use crate::ports::{PortEntry, UNKNOWN};
 use crate::safety::{self, Label, Level};
 
 /// How long to wait after a signal for the process to exit. Servers often take a moment
@@ -26,6 +26,8 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const EXIT_POLL: Duration = Duration::from_millis(100);
 /// Folders in messages are shown whole, however long.
 const FULL_FOLDER: usize = usize::MAX;
+/// The longest command line shown in a question, in characters. Some run to thousands.
+const COMMAND_WIDTH: usize = 300;
 
 /// One value given to `--kill`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +104,15 @@ impl<'a> Action<'a> {
     fn target(&self) -> &'a PortEntry {
         match self {
             Self::Signal(target) | Self::StopContainer { target, .. } => target,
+        }
+    }
+
+    /// Whether this signals a process killport doesn't recognise. On a port that is
+    /// protected for another reason, `--allow-protected` has already answered for it.
+    fn is_unknown(&self) -> bool {
+        match self {
+            Self::Signal(target) => safety::classify(target.port, &target.process) == Label::Check,
+            Self::StopContainer { .. } => false,
         }
     }
 
@@ -231,8 +242,7 @@ pub fn action_for(target: &PortEntry, allow_protected: bool) -> Result<Action<'_
 /// Runs `--kill` against the scanned ports and returns the exit code: success only when
 /// nothing was refused and everything else was stopped.
 ///
-/// Because a mistyped range can match far more than was meant, a range lists what it
-/// found and asks once before killing anything, unless `--yes` was given.
+/// Asks once before killing anything when [`asks_first`] says so.
 pub fn direct_kill(ports: &[PortEntry], cli: &Cli, theme: &Theme) -> ExitCode {
     let plan = plan(ports, &cli.kill, cli.allow_protected);
     for (target, refusal) in &plan.refusals {
@@ -242,18 +252,20 @@ pub fn direct_kill(ports: &[PortEntry], cli: &Cli, theme: &Theme) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let can_prompt = std::io::stdin().is_terminal();
+    // Questions are drawn on stderr, so with `2>/dev/null` nobody would see them.
+    let can_prompt = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let has_range = cli
         .kill
         .iter()
         .any(|target| matches!(target, KillTarget::Range(..)));
-    if has_range && !cli.yes && !confirm_range(&plan.actions, can_prompt, theme) {
+    let asks = asks_first(&plan.actions, has_range, cli.yes, can_prompt);
+    if asks && !confirm_all(&plan.actions, can_prompt, theme) {
         return ExitCode::FAILURE;
     }
 
     // A process may exit while the question is open or while others are being stopped,
-    // and that is as good as killing it. For one named port it stays an error.
-    let exited_is_fine = has_range || plan.actions.len() > 1;
+    // and that is as good as killing it. For one named port with no question it is an error.
+    let exited_is_fine = asks || has_range || plan.actions.len() > 1;
     let all_stopped = perform_all(&plan.actions, exited_is_fine, cli.force, can_prompt, theme);
     if all_stopped && plan.refusals.is_empty() {
         ExitCode::SUCCESS
@@ -262,33 +274,19 @@ pub fn direct_kill(ports: &[PortEntry], cli: &Cli, theme: &Theme) -> ExitCode {
     }
 }
 
-/// Lists what a range matched and asks whether to stop it. When it can't ask, says how
-/// to skip the question and returns false.
-fn confirm_range(actions: &[Action<'_>], can_prompt: bool, theme: &Theme) -> bool {
-    let count = actions.len();
-    anstream::eprintln!("\n  In use:");
-    for action in actions {
-        let target = action.target();
-        let port = paint(theme.port, format!(":{}", target.port));
-        match action {
-            Action::Signal(_) => {
-                let label = safety::classify(target.port, &target.process);
-                anstream::eprintln!(
-                    "    {port} {} (PID {}){} {}",
-                    paint(theme.process, printable(&target.process)),
-                    paint(theme.pid, target.pid),
-                    paint(theme.folder, in_folder(&target.cwd, FULL_FOLDER)),
-                    paint(theme.label(label), label.as_str()),
-                );
-            }
-            Action::StopContainer { container, .. } => anstream::eprintln!(
-                "    {port} container {} {}",
-                paint(theme.process, printable(&container.name)),
-                paint(theme.label(Label::Docker), Label::Docker.as_str()),
-            ),
-        }
-    }
-    anstream::eprintln!();
+/// Whether `--kill` needs a yes before it kills anything. `--yes` answers in advance.
+///
+/// A range always needs one, because a mistyped range can match far more than was meant.
+/// An unknown process needs one only when killport can ask: a script that names the port
+/// has already said what it wants, and refusing would break it.
+fn asks_first(actions: &[Action<'_>], has_range: bool, yes: bool, can_prompt: bool) -> bool {
+    !yes && (has_range || (can_prompt && actions.iter().any(Action::is_unknown)))
+}
+
+/// Lists everything that would be stopped and asks once whether to go ahead. When it
+/// can't ask, says how to skip the question and returns false.
+fn confirm_all(actions: &[Action<'_>], can_prompt: bool, theme: &Theme) -> bool {
+    anstream::eprintln!("{}", list_actions(actions, can_prompt, theme));
 
     if !can_prompt {
         anstream::eprintln!(
@@ -298,16 +296,55 @@ fn confirm_range(actions: &[Action<'_>], can_prompt: bool, theme: &Theme) -> boo
         );
         return false;
     }
-    let question = if count == 1 {
-        "Stop it?".to_owned()
-    } else {
-        format!("Stop all {count}?")
+    let question = match actions.len() {
+        1 => "Stop it?".to_owned(),
+        count => format!("Stop all {count}?"),
     };
     let confirmed = confirm(&question);
     if !confirmed {
         anstream::println!("\n  {}\n", paint(theme.muted, "Cancelled."));
     }
     confirmed
+}
+
+/// One line for each action, under a heading. With `show_commands`, an unknown process
+/// also gets its command line, which often says what it is. Command lines can hold
+/// secrets, so they are left out when the list isn't shown to a person.
+fn list_actions(actions: &[Action<'_>], show_commands: bool, theme: &Theme) -> String {
+    let heading = match actions {
+        [action] if action.is_unknown() => "Unknown process:",
+        _ => "In use:",
+    };
+    let mut text = format!("\n  {heading}\n");
+    for action in actions {
+        let target = action.target();
+        let port = paint(theme.port, format!(":{}", target.port));
+        // Writing to a String can't fail.
+        let _ = match action {
+            Action::Signal(_) => {
+                let label = safety::classify(target.port, &target.process);
+                writeln!(
+                    text,
+                    "    {port} {} (PID {}){} {}",
+                    paint(theme.process, printable(&target.process)),
+                    paint(theme.pid, target.pid),
+                    paint(theme.folder, in_folder(&target.cwd, FULL_FOLDER)),
+                    paint(theme.label(label), label.as_str()),
+                )
+            }
+            Action::StopContainer { container, .. } => writeln!(
+                text,
+                "    {port} container {} {}",
+                paint(theme.process, printable(&container.name)),
+                paint(theme.label(Label::Docker), Label::Docker.as_str()),
+            ),
+        };
+        if show_commands && action.is_unknown() && target.command != UNKNOWN {
+            let command = truncate(&printable(&target.command), COMMAND_WIDTH);
+            let _ = writeln!(text, "      {}", paint(theme.muted, command));
+        }
+    }
+    text
 }
 
 /// Carries out each action in turn and returns whether all of them succeeded. A process
@@ -890,6 +927,89 @@ mod tests {
         // As before, port 8080 on its own is not protected.
         let alone = plan(&ports, &[KillTarget::Port(8080)], false);
         assert_eq!(alone.actions, [Action::Signal(&ports[1])]);
+    }
+
+    #[test]
+    fn only_unknown_processes_and_ranges_ask_first() {
+        let known = [
+            entry(3000, 1, "node"),
+            entry(5432, 2, "postgres"),
+            entry(9222, 3, "Google Chrome"),
+            docker_entry(8080, "com.docke", Some("web")),
+        ];
+        let known: Vec<Action<'_>> = known
+            .iter()
+            .map(|entry| action_for(entry, false).expect("allowed"))
+            .collect();
+        let ssh = entry(8081, 5, "ssh");
+        let mixed = [&known[..], &[Action::Signal(&ssh)]].concat();
+
+        assert!(!asks_first(&known, false, false, true));
+        assert!(asks_first(&mixed, false, false, true));
+        // Without a terminal, an unknown process on a named port is killed as asked, but a
+        // range still needs a yes.
+        assert!(!asks_first(&mixed, false, false, false));
+        assert!(asks_first(&known, true, false, false));
+        // `--yes` answers for both.
+        assert!(!asks_first(&mixed, true, true, true));
+    }
+
+    #[test]
+    fn an_allowed_protected_process_does_not_ask_again() {
+        let ssh = entry(80, 5, "ssh");
+        let action = action_for(&ssh, true).expect("allowed");
+        assert!(!asks_first(&[action], false, false, true));
+    }
+
+    #[test]
+    fn the_question_shows_the_command_of_unknown_processes_only() {
+        let mut ssh = entry(8080, 5, "ssh");
+        ssh.command = "ssh -L 8080:localhost:80 web\u{1b}[2J".to_owned();
+        let mut node = entry(3000, 1, "node");
+        node.command = "node server.js --token=secret".to_owned();
+        let actions = [Action::Signal(&node), Action::Signal(&ssh)];
+
+        let text = plain(&list_actions(&actions, true, &Theme::new(true)));
+        assert!(text.contains("In use:"), "{text}");
+        assert!(
+            text.contains("ssh (PID 5) check\n      ssh -L 8080:localhost:80 web?[2J\n"),
+            "{text}"
+        );
+        assert!(!text.contains("secret"), "{text}");
+
+        let text = plain(&list_actions(&actions[1..], true, &Theme::new(true)));
+        assert!(text.contains("Unknown process:"), "{text}");
+
+        // A list that can't be followed by a question may end up in a script's log.
+        let text = plain(&list_actions(&actions, false, &Theme::new(true)));
+        assert!(text.contains("ssh (PID 5) check"), "{text}");
+        assert!(!text.contains("-L 8080"), "{text}");
+    }
+
+    #[test]
+    fn a_long_command_is_cut_and_an_unreadable_one_left_out() {
+        let mut long = entry(8080, 5, "tool");
+        long.command = format!("tool {}", "x".repeat(5000));
+        let text = plain(&list_actions(
+            &[Action::Signal(&long)],
+            true,
+            &Theme::new(true),
+        ));
+        assert!(text.contains("xxx…"), "{text}");
+        assert!(text.len() < 500, "{} bytes", text.len());
+
+        let unreadable = entry(8080, 5, "tool");
+        let text = plain(&list_actions(
+            &[Action::Signal(&unreadable)],
+            true,
+            &Theme::new(true),
+        ));
+        assert!(text.ends_with("tool (PID 5) check\n"), "{text}");
+    }
+
+    /// `text` without its colours.
+    fn plain(text: &str) -> String {
+        anstream::adapter::strip_str(text).to_string()
     }
 
     #[test]
