@@ -3,14 +3,15 @@
 //! Rendering functions return strings with colour codes. They are written through
 //! `anstream`, which removes the codes when stdout is not a terminal or `NO_COLOR` is set.
 
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::time::Duration;
 
-use anstyle::{Ansi256Color, AnsiColor, Color, RgbColor, Style};
+use anstyle::{Ansi256Color, Color, RgbColor, Style};
 use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::ports::{CpuPercent, PortEntry, UNKNOWN};
-use crate::safety::{self, Label, Level};
+use crate::safety::{self, Label};
 
 /// A spinner with `message` on stderr until `finish_and_clear` is called.
 /// It draws nothing when stderr is not a terminal.
@@ -25,23 +26,28 @@ pub fn start_spinner(message: String) -> ProgressBar {
     spinner
 }
 
-/// Width used when stdout is not a terminal.
-const DEFAULT_COLUMNS: usize = 100;
+/// Width used when stdout is not a terminal: enough for every column.
+const DEFAULT_COLUMNS: usize = 120;
 /// Below this width the compact view replaces the table.
 const COMPACT_BELOW: usize = 70;
-/// From this width the full table layout is used.
-const FULL_FROM: usize = 110;
+/// From this width the table has an ADDRESS column.
+const ADDRESS_FROM: usize = 120;
+/// From this width process names get more room.
+const LONG_NAMES_FROM: usize = 130;
 
-/// Column widths, including one space of padding on each side, for
-/// `# PORT PID PROCESS USER ADDRESS CPU RAM TYPE`.
-const MEDIUM_WIDTHS: [usize; COLUMNS] = [5, 8, 7, 16, 10, 16, 7, 8, 8];
-const FULL_WIDTHS: [usize; COLUMNS] = [6, 8, 8, 22, 14, 17, 7, 8, 9];
-const HEADERS: [&str; COLUMNS] = [
-    "#", "PORT", "PID", "PROCESS", "USER", "ADDRESS", "CPU", "RAM", "TYPE",
-];
-const COLUMNS: usize = 9;
-const PROCESS_COLUMN: usize = 3;
-const USER_COLUMN: usize = 4;
+/// Spaces before a table row and between its columns.
+const TABLE_INDENT: usize = 4;
+const TABLE_GAP: usize = 2;
+/// The fewest characters worth giving the FOLDER column. With less room, folders go on
+/// their own line under each row.
+const MIN_FOLDER_WIDTH: usize = 20;
+/// Leaves room for a three-digit row number and the longest USER column at 70 columns.
+const MIN_PROCESS_WIDTH: usize = 9;
+
+/// From these values CPU and RAM are shown in the warning colour.
+const BUSY_CPU_PERCENT: f64 = 50.0;
+/// 999.5 MB, where [`format_memory`] starts to say `1.0 GB`.
+const LARGE_MEMORY_BYTES: u64 = 1_048_051_712;
 
 const COMPACT_PROCESS_WIDTH: usize = 14;
 const COMPACT_USER_WIDTH: usize = 10;
@@ -65,9 +71,11 @@ pub struct Theme {
     pub process: Style,
     pub user: Style,
     pub folder: Style,
+    pub value: Style,
     pub header: Style,
+    pub container: Style,
+    pub database: Style,
     pub banner_name: Style,
-    pub border: Style,
 }
 
 impl Theme {
@@ -95,21 +103,23 @@ impl Theme {
             process: rgb(0xF9A8D4),
             user: rgb(0x67E8F9),
             folder: Style::new(),
-            header: rgb(0xA78BFA).bold().underline(),
+            value: Style::new(),
+            header: rgb(0xA78BFA).bold(),
+            container: rgb(0x67E8F9),
+            database: rgb(0xC084FC),
             banner_name: rgb(0xC084FC).bold(),
-            border: Style::new().fg_color(Some(Color::Ansi(AnsiColor::BrightBlack))),
         }
     }
 
-    fn port_for(&self, port: u16) -> Style {
-        if port < 1024 { self.warn } else { self.port }
-    }
-
-    fn level(&self, level: Level) -> Style {
-        match level {
-            Level::Protected => self.danger,
-            Level::Caution => self.warn,
-            Level::Normal => self.accent,
+    /// The colour of a TYPE label. Only `check`, an unknown process, has the warning colour.
+    fn label(&self, label: Label) -> Style {
+        match label {
+            Label::Dev => self.accent,
+            Label::Docker => self.container,
+            Label::Db => self.database,
+            Label::Check => self.warn,
+            Label::App => self.muted,
+            Label::System | Label::Priv => self.danger,
         }
     }
 }
@@ -158,7 +168,7 @@ pub fn home_dir() -> Option<String> {
     std::env::var("HOME").ok()
 }
 
-/// The width of stdout, or 100 when stdout is not a terminal.
+/// The width of stdout, or 120 when stdout is not a terminal.
 pub fn stdout_columns() -> usize {
     terminal_size::terminal_size_of(std::io::stdout())
         .map(|(width, _)| usize::from(width.0))
@@ -166,21 +176,39 @@ pub fn stdout_columns() -> usize {
         .unwrap_or(DEFAULT_COLUMNS)
 }
 
-/// How the port list is laid out for a terminal width.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Layout {
-    Compact,
-    Table([usize; COLUMNS]),
+/// The groups of the port list, in the order they are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    /// Dev servers, databases, containers and anything unknown.
+    Servers,
+    Apps,
+    /// What killport protects: system services and ports below 1024.
+    System,
 }
 
-pub fn layout_for(columns: usize) -> Layout {
-    if columns < COMPACT_BELOW {
-        Layout::Compact
-    } else if columns < FULL_FROM {
-        Layout::Table(MEDIUM_WIDTHS)
-    } else {
-        Layout::Table(FULL_WIDTHS)
+impl Section {
+    fn of(entry: &PortEntry) -> Self {
+        match safety::classify(entry.port, &entry.process) {
+            Label::Dev | Label::Docker | Label::Db | Label::Check => Self::Servers,
+            Label::App => Self::Apps,
+            Label::System | Label::Priv => Self::System,
+        }
     }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Servers => "YOUR SERVERS",
+            Self::Apps => "APPS",
+            Self::System => "SYSTEM · protected",
+        }
+    }
+}
+
+/// Puts `ports` in the order [`render_ports`] shows them: section by section, keeping
+/// their order within each. The menu's row numbers are positions in the same list, so
+/// sort it once, before both.
+pub fn sort_by_section(ports: &mut [PortEntry]) {
+    ports.sort_by_key(Section::of);
 }
 
 /// The boxed banner, with a blank line before and after.
@@ -199,8 +227,9 @@ pub fn render_banner(theme: &Theme) -> String {
 }
 
 /// The port table, the compact view for narrow terminals, or the "no ports" line.
+/// `ports` must be in [`sort_by_section`] order; each row is numbered by its position.
 /// Folders under `home` are shown with `~`. When every process belongs to `me`, the user
-/// running killport, the USER column is left out and PROCESS gets its room.
+/// running killport, the USER column is left out.
 pub fn render_ports(
     ports: &[PortEntry],
     columns: usize,
@@ -216,10 +245,23 @@ pub fn render_ports(
         );
     }
     let show_user = !me.is_some_and(|me| ports.iter().all(|entry| entry.user == me));
-    match layout_for(columns) {
-        Layout::Compact => render_compact(ports, home, show_user, theme),
-        Layout::Table(widths) => render_table(ports, &widths, home, show_user, theme),
-    }
+    // The compact view has no room for the total; its headings count each section.
+    let (mut text, total) = if columns < COMPACT_BELOW {
+        (render_compact(ports, home, show_user, theme), String::new())
+    } else {
+        let total = paint(theme.muted, port_count(ports.len()));
+        (
+            render_table(ports, columns, home, show_user, theme),
+            format!(" · {total}"),
+        )
+    };
+    text.push_str(&format!(
+        "\n\n  {} {} protected · {} unknown, look first{total}\n\n",
+        paint(theme.muted, "ℹ"),
+        paint(theme.danger, "system/priv"),
+        paint(theme.warn, "check"),
+    ));
+    text
 }
 
 /// `--json` output: the entries with 2-space indentation and a final newline.
@@ -230,121 +272,260 @@ pub fn render_json(ports: &[PortEntry]) -> String {
     json
 }
 
-/// The table. Under each row with a folder worth showing (see [`shown_folder`]), a line
-/// spanning every column but `#` shows it; the header has a `FOLDER` line to match when
-/// any row has one. The table stays as wide as without the folders, and as wide without
-/// the USER column: PROCESS takes its width.
+/// A table column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Number,
+    Port,
+    Pid,
+    Process,
+    User,
+    Folder,
+    Address,
+    Cpu,
+    Ram,
+    Type,
+}
+
+impl Column {
+    fn header(self) -> &'static str {
+        match self {
+            Self::Number => "#",
+            Self::Port => "PORT",
+            Self::Pid => "PID",
+            Self::Process => "PROCESS",
+            Self::User => "USER",
+            Self::Folder => "FOLDER",
+            Self::Address => "ADDRESS",
+            Self::Cpu => "CPU",
+            Self::Ram => "RAM",
+            Self::Type => "TYPE",
+        }
+    }
+
+    /// The most characters the column takes in a terminal `columns` wide.
+    fn max_width(self, columns: usize) -> usize {
+        match self {
+            Self::Process if columns < LONG_NAMES_FROM => 20,
+            Self::Process => 26,
+            Self::User => 12,
+            // Any IPv4 address.
+            Self::Address => 15,
+            _ => usize::MAX,
+        }
+    }
+
+    /// The text and style for the port at `index` in the list.
+    fn cell(
+        self,
+        index: usize,
+        entry: &PortEntry,
+        home: Option<&str>,
+        theme: &Theme,
+    ) -> (String, Style) {
+        match self {
+            Self::Number => ((index + 1).to_string(), theme.muted),
+            Self::Port => (format!(":{}", entry.port), theme.port),
+            Self::Pid => (entry.pid.to_string(), theme.muted),
+            Self::Process => (printable(shown_name(entry)), theme.process),
+            Self::User => (printable(&entry.user), theme.user),
+            Self::Folder => (shown_folder(entry, home).unwrap_or_default(), theme.folder),
+            Self::Address => (printable(&entry.local_address), theme.muted),
+            Self::Cpu => (cpu_text(entry), cpu_style(entry, theme)),
+            Self::Ram => (memory_text(entry), memory_style(entry, theme)),
+            Self::Type => {
+                let label = safety::classify(entry.port, &entry.process);
+                (label.as_str().to_owned(), theme.label(label))
+            }
+        }
+    }
+
+    /// `text` cut to fit `width` and padded to it. Numbers line up on the right.
+    fn fit(self, text: &str, width: usize, style: Style) -> String {
+        let text = match self {
+            Self::Folder => truncate_start(text, width),
+            _ => truncate(text, width),
+        };
+        let padding = " ".repeat(width.saturating_sub(text.chars().count()));
+        match self {
+            Self::Number | Self::Cpu | Self::Ram => format!("{padding}{}", paint(style, text)),
+            // The last column needs no padding.
+            Self::Type => paint(style, text),
+            _ => format!("{}{padding}", paint(style, text)),
+        }
+    }
+}
+
+/// The columns to show and their widths, for a terminal `columns` wide. Each is as wide
+/// as its longest text, up to a limit, and FOLDER gets the room that is left. FOLDER is
+/// missing when no row has a folder, or when they need their own lines.
+fn table_columns(
+    ports: &[PortEntry],
+    columns: usize,
+    home: Option<&str>,
+    show_user: bool,
+    theme: &Theme,
+) -> Vec<(Column, usize)> {
+    let longest = |column: Column| {
+        ports
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| column.cell(index, entry, home, theme).0.chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    let mut table: Vec<(Column, usize)> = [
+        Column::Number,
+        Column::Port,
+        Column::Pid,
+        Column::Process,
+        Column::User,
+        Column::Address,
+        Column::Cpu,
+        Column::Ram,
+        Column::Type,
+    ]
+    .into_iter()
+    .filter(|&column| match column {
+        Column::User => show_user,
+        Column::Address => columns >= ADDRESS_FROM,
+        _ => true,
+    })
+    .map(|column| {
+        let width = longest(column)
+            .max(column.header().len())
+            .min(column.max_width(columns));
+        (column, width)
+    })
+    .collect();
+
+    let used = TABLE_INDENT
+        + table.iter().map(|(_, width)| width).sum::<usize>()
+        + TABLE_GAP * (table.len() - 1);
+    let folder = longest(Column::Folder).max(Column::Folder.header().len());
+    let room = columns.saturating_sub(used + TABLE_GAP);
+    if longest(Column::Folder) > 0 && room >= folder.min(MIN_FOLDER_WIDTH) {
+        let before = table
+            .iter()
+            .position(|(column, _)| matches!(column, Column::Address | Column::Cpu))
+            .expect("the table always has a CPU column");
+        table.insert(before, (Column::Folder, folder.min(room)));
+    } else if let Some((_, width)) = table
+        .iter_mut()
+        .find(|(column, _)| *column == Column::Process)
+    {
+        *width = width
+            .saturating_sub(used.saturating_sub(columns))
+            .max(MIN_PROCESS_WIDTH.min(*width));
+    }
+    table
+}
+
+/// The table: a line of column names, then each section's heading and one line per port.
+/// Where the terminal has no room for a FOLDER column, folders go under their rows.
 fn render_table(
     ports: &[PortEntry],
-    widths: &[usize; COLUMNS],
+    columns: usize,
     home: Option<&str>,
     show_user: bool,
     theme: &Theme,
 ) -> String {
-    let mut widths = widths.to_vec();
-    let mut headers = HEADERS.to_vec();
-    if !show_user {
-        // The USER cell and the bar before it.
-        widths[PROCESS_COLUMN] += widths.remove(USER_COLUMN) + 1;
-        headers.remove(USER_COLUMN);
-    }
-    let folders: Vec<Option<String>> = ports
-        .iter()
-        .map(|entry| shown_folder(entry, home))
-        .collect();
-    let any_folder = folders.iter().any(Option::is_some);
-
-    // A horizontal line, with `first` where it meets the bar after `#` and `rest` where
-    // it meets the other bars. Folder lines have no bars after the first, so a line under
-    // one uses `┬` and `─` where a line under a row of cells uses `┼` and `┴`.
-    let rule = |left: &str, first: &str, rest: &str, right: &str| {
-        let mut line = left.to_owned();
-        for (index, &width) in widths.iter().enumerate() {
-            match index {
-                0 => {}
-                1 => line.push_str(first),
-                _ => line.push_str(rest),
-            }
-            line.push_str(&"─".repeat(width));
-        }
-        line.push_str(right);
-        paint(theme.border, line)
-    };
-    let bar = paint(theme.border, "│");
-    let row = |cells: Vec<(String, Style)>| {
-        let cells: Vec<String> = cells
-            .iter()
-            .zip(&widths)
-            .map(|((text, style), &width)| cell(text, width, *style))
-            .collect();
-        format!("{bar}{}{bar}", cells.join(&bar))
-    };
-    // The folder spans the columns after `#` and the bars between them.
-    let folder_width = widths[1..].iter().sum::<usize>() + widths.len() - 2;
-    let folder_line = |text: &str, style: Style| {
-        let text = truncate_start(text, folder_width.saturating_sub(2));
+    let table = table_columns(ports, columns, home, show_user, theme);
+    let folder_column = table.iter().any(|(column, _)| *column == Column::Folder);
+    let line = |cells: Vec<String>| {
         format!(
-            "{bar}{}{bar}{}{bar}",
-            cell("", widths[0], theme.muted),
-            cell(&text, folder_width, style),
+            "{}{}",
+            " ".repeat(TABLE_INDENT),
+            cells.join(&" ".repeat(TABLE_GAP))
         )
     };
+    // Folder lines start under PORT.
+    let folder_indent = TABLE_INDENT + table[0].1 + TABLE_GAP;
 
-    let mut lines = vec![
-        rule("┌", "┬", "┬", "┐"),
-        row(headers
+    let header = line(
+        table
             .iter()
-            .map(|header| ((*header).to_owned(), theme.header))
-            .collect()),
-    ];
-    if any_folder {
-        lines.push(folder_line("FOLDER", theme.header));
-    }
-    let mut under_folder = any_folder;
-    for (index, (entry, shown)) in ports.iter().zip(&folders).enumerate() {
-        let label = safety::classify(entry.port, &entry.process);
-        lines.push(if under_folder {
-            rule("├", "┼", "┬", "┤")
-        } else {
-            rule("├", "┼", "┼", "┤")
-        });
-        let mut cells = vec![
-            ((index + 1).to_string(), theme.muted),
-            (format!(":{}", entry.port), theme.port_for(entry.port)),
-            (entry.pid.to_string(), theme.pid),
-            (printable(shown_name(entry)), theme.process),
-            (printable(&entry.user), theme.user),
-            (printable(&entry.local_address), theme.dim),
-            (cpu_text(entry), theme.muted),
-            (memory_text(entry), theme.muted),
-            (label.as_str().to_owned(), theme.level(label.level())),
-        ];
-        if !show_user {
-            cells.remove(USER_COLUMN);
+            .map(|(column, width)| column.fit(column.header(), *width, theme.muted))
+            .collect(),
+    );
+    let sections = render_sections(ports, "  ", theme, |index, entry| {
+        let row = line(
+            table
+                .iter()
+                .map(|(column, width)| {
+                    let (text, style) = column.cell(index, entry, home, theme);
+                    column.fit(&text, *width, style)
+                })
+                .collect(),
+        );
+        match shown_folder(entry, home) {
+            Some(shown) if !folder_column => format!(
+                "{row}\n{}{}",
+                " ".repeat(folder_indent),
+                paint(
+                    theme.folder,
+                    truncate_start(&shown, columns.saturating_sub(folder_indent))
+                )
+            ),
+            _ => row,
         }
-        lines.push(row(cells));
-        if let Some(shown) = shown {
-            lines.push(folder_line(shown, theme.folder));
-        }
-        under_folder = shown.is_some();
-    }
-    lines.push(if under_folder {
-        rule("└", "┴", "─", "┘")
-    } else {
-        rule("└", "┴", "┴", "┘")
     });
-
-    format!(
-        "{}\n\n  {} {} are protected · {} means review before killing · {}\n\n",
-        lines.join("\n"),
-        paint(theme.muted, "ℹ"),
-        paint(theme.danger, "system/priv"),
-        paint(theme.warn, caution_labels(ports)),
-        paint(theme.muted, ports_listening(ports.len())),
-    )
+    format!("{header}\n{sections}")
 }
 
-/// The folder to show under a row, or `None` when it would say nothing: `/`, where
+/// Each section's heading, after `indent`, and its ports as drawn by `row`, which gets
+/// each port and its position in the whole list. A blank line separates sections.
+fn render_sections(
+    ports: &[PortEntry],
+    indent: &str,
+    theme: &Theme,
+    row: impl Fn(usize, &PortEntry) -> String,
+) -> String {
+    let mut index = 0;
+    let mut sections = Vec::new();
+    for group in ports.chunk_by(|a, b| Section::of(a) == Section::of(b)) {
+        let mut lines = vec![format!(
+            "{indent}{}  {}",
+            paint(theme.header, Section::of(&group[0]).title()),
+            paint(theme.muted, section_summary(group)),
+        )];
+        for entry in group {
+            lines.push(row(index, entry));
+            index += 1;
+        }
+        sections.push(lines.join("\n"));
+    }
+    sections.join("\n\n")
+}
+
+/// A section's port count and memory, such as `4 ports · 1.5 GB RAM + containers`. A
+/// process on several ports counts once. Containers' memory can't be read, so it is named
+/// rather than counted, and `at least` stands for any other process that can't be read.
+fn section_summary(group: &[PortEntry]) -> String {
+    let count = port_count(group.len());
+    let memory: HashMap<u32, Option<u64>> = group
+        .iter()
+        .filter(|entry| entry.container.is_none())
+        .map(|entry| (entry.pid, entry.memory_bytes))
+        .collect();
+    if memory.values().all(Option::is_none) {
+        return count;
+    }
+    let at_least = if memory.values().any(Option::is_none) {
+        "at least "
+    } else {
+        ""
+    };
+    let containers = if group.iter().any(|entry| entry.container.is_some()) {
+        " + containers"
+    } else {
+        ""
+    };
+    let total = format_memory(memory.values().flatten().sum());
+    format!("{count} · {at_least}{total} RAM{containers}")
+}
+
+/// The folder to show for a row, or `None` when it would say nothing: `/`, where
 /// system services and app helpers run, or a container row, whose process is Docker's
 /// forwarder running in Docker's own data folder. A folder that couldn't be read shows
 /// as `-`, so a missing folder still tells you `sudo` may show it.
@@ -352,8 +533,8 @@ fn shown_folder(entry: &PortEntry, home: Option<&str>) -> Option<String> {
     (entry.cwd != "/" && entry.container.is_none()).then(|| folder(&entry.cwd, home))
 }
 
-/// One line per port, then an indented line with its folder when there is one worth
-/// showing. Without the USER column, PROCESS takes its width.
+/// The sections with one line per port, then an indented line with its folder when there
+/// is one worth showing. Without the USER column, PROCESS takes its width.
 fn render_compact(
     ports: &[PortEntry],
     home: Option<&str>,
@@ -366,56 +547,40 @@ fn render_compact(
     } else {
         COMPACT_PROCESS_WIDTH + COMPACT_USER_WIDTH + 2
     };
-    let lines: Vec<String> = ports
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let label = safety::classify(entry.port, &entry.process);
-            let mut line = vec![
-                paint(theme.muted, format!("{:>2}", index + 1)),
-                paint(
-                    theme.port_for(entry.port),
-                    format!("{:<7}", format!(":{}", entry.port)),
+    render_sections(ports, "", theme, |index, entry| {
+        let label = safety::classify(entry.port, &entry.process);
+        let mut line = vec![
+            paint(theme.muted, format!("{:>2}", index + 1)),
+            paint(theme.port, format!("{:<7}", format!(":{}", entry.port))),
+            paint(theme.muted, format!("{:<7}", entry.pid)),
+            paint(
+                theme.process,
+                format!(
+                    "{:<process_width$}",
+                    truncate(&printable(shown_name(entry)), process_width)
                 ),
-                paint(theme.pid, format!("{:<7}", entry.pid)),
-                paint(
-                    theme.process,
-                    format!(
-                        "{:<process_width$}",
-                        truncate(&printable(shown_name(entry)), process_width)
-                    ),
+            ),
+        ];
+        if show_user {
+            line.push(paint(
+                theme.user,
+                format!(
+                    "{:<COMPACT_USER_WIDTH$}",
+                    truncate(&printable(&entry.user), COMPACT_USER_WIDTH)
                 ),
-            ];
-            if show_user {
-                line.push(paint(
-                    theme.user,
-                    format!(
-                        "{:<COMPACT_USER_WIDTH$}",
-                        truncate(&printable(&entry.user), COMPACT_USER_WIDTH)
-                    ),
-                ));
-            }
-            line.push(paint(theme.level(label.level()), label.as_str()));
-            let line = line.join("  ");
-            match shown_folder(entry, home) {
-                Some(shown) => format!(
-                    "{line}\n{}{}",
-                    " ".repeat(COMPACT_FOLDER_INDENT),
-                    paint(theme.folder, truncate_start(&shown, COMPACT_FOLDER_WIDTH))
-                ),
-                None => line,
-            }
-        })
-        .collect();
-
-    format!(
-        "{}\n\n  {} Compact view · {} protected · {} review first · {}\n\n",
-        lines.join("\n"),
-        paint(theme.muted, "ℹ"),
-        paint(theme.danger, "system/priv"),
-        paint(theme.warn, caution_labels(ports)),
-        paint(theme.muted, ports_listening(ports.len())),
-    )
+            ));
+        }
+        line.push(paint(theme.label(label), label.as_str()));
+        let line = line.join("  ");
+        match shown_folder(entry, home) {
+            Some(shown) => format!(
+                "{line}\n{}{}",
+                " ".repeat(COMPACT_FOLDER_INDENT),
+                paint(theme.folder, truncate_start(&shown, COMPACT_FOLDER_WIDTH))
+            ),
+            None => line,
+        }
+    })
 }
 
 /// The name in the PROCESS column: the container for a Docker port whose container is
@@ -442,13 +607,46 @@ fn cpu_text(entry: &PortEntry) -> String {
     }
 }
 
-/// The RAM column, at most 6 characters: `207 MB`, `1.4 GB` or `12 GB`, in units of 1024
-/// like Activity Monitor. `-` in the same cases as [`cpu_text`].
+/// Highlights a busy process and fades one that is idle or unknown.
+fn cpu_style(entry: &PortEntry, theme: &Theme) -> Style {
+    match entry.cpu_percent.map(CpuPercent::as_f64) {
+        Some(percent) if entry.container.is_none() && percent > 0.0 => {
+            if percent >= BUSY_CPU_PERCENT {
+                theme.warn
+            } else {
+                theme.value
+            }
+        }
+        _ => theme.muted,
+    }
+}
+
+/// The RAM column: [`format_memory`], or `-` in the same cases as [`cpu_text`].
 fn memory_text(entry: &PortEntry) -> String {
+    entry
+        .memory_bytes
+        .filter(|_| entry.container.is_none())
+        .map_or_else(|| UNKNOWN.to_owned(), format_memory)
+}
+
+/// Highlights a process using a lot of memory and fades an unknown value.
+fn memory_style(entry: &PortEntry, theme: &Theme) -> Style {
+    match entry.memory_bytes {
+        Some(bytes) if entry.container.is_none() => {
+            if bytes >= LARGE_MEMORY_BYTES {
+                theme.warn
+            } else {
+                theme.value
+            }
+        }
+        _ => theme.muted,
+    }
+}
+
+/// `207 MB`, `1.4 GB` or `12 GB`: at most 6 characters, in units of 1024 like Activity
+/// Monitor.
+fn format_memory(bytes: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
-    let Some(bytes) = entry.memory_bytes.filter(|_| entry.container.is_none()) else {
-        return UNKNOWN.to_owned();
-    };
     // Exact up to 2^53 bytes, far more memory than any Mac has.
     let mb = bytes as f64 / MB;
     let gb = mb / 1024.0;
@@ -461,33 +659,6 @@ fn memory_text(entry: &PortEntry) -> String {
     } else {
         format!("{gb:.0} GB")
     }
-}
-
-/// The labels the footer lists as "review first". `db` and `docker` are named only when
-/// such a port is shown, so the footer for other lists stays as it was.
-fn caution_labels(ports: &[PortEntry]) -> String {
-    let shown = |label| {
-        ports
-            .iter()
-            .any(|entry| safety::classify(entry.port, &entry.process) == label)
-    };
-    let mut labels = vec!["app"];
-    if shown(Label::Db) {
-        labels.push("db");
-    }
-    labels.push("check");
-    if shown(Label::Docker) {
-        labels.push("docker");
-    }
-    labels.join("/")
-}
-
-/// One table cell: the text cut to fit, padded to the column width with one space each side.
-fn cell(text: &str, width: usize, style: Style) -> String {
-    let inner = width.saturating_sub(2);
-    let text = truncate(text, inner);
-    let padding = inner.saturating_sub(text.chars().count());
-    format!(" {}{} ", paint(style, &text), " ".repeat(padding))
 }
 
 /// A process's working directory ready to print: under `home` it starts with `~`, and
@@ -562,9 +733,9 @@ pub fn truncate_start(text: &str, max: usize) -> String {
     cut
 }
 
-fn ports_listening(count: usize) -> String {
+fn port_count(count: usize) -> String {
     let plural = if count == 1 { "" } else { "s" };
-    format!("{count} port{plural} listening")
+    format!("{count} port{plural}")
 }
 
 /// Terminal columns taken by `text`, counting `⚓` and emoji as 2.
@@ -586,11 +757,10 @@ mod tests {
     /// The home folder the sample folders are under.
     const HOME: Option<&str> = Some("/Users/dev");
 
-    /// The fixtures keep the table width and text of killport v1.0.0 (the JavaScript
-    /// version), add a folder line under each row, and show CPU and RAM instead of the
-    /// protocol. The folders cover a system service's `/`, a project under the home
-    /// folder, one that can't be read, and one too long for any layout. The CPU and RAM
-    /// values cover another user's process, whose memory can't be read, and the widest.
+    /// The fixtures cover each section, and a folder that is a system service's `/`, a
+    /// project under the home folder, one that can't be read, and one too long for any
+    /// layout. The CPU and RAM values cover another user's process, whose memory can't be
+    /// read, and the widest.
     fn sample_ports() -> Vec<PortEntry> {
         let entry =
             |port, pid, process: &str, user: &str, address: &str, protocol, cwd: &str| PortEntry {
@@ -649,29 +819,162 @@ mod tests {
         ports
     }
 
+    /// The list as `run` shows it: sorted into sections, then rendered.
+    fn render(ports: &[PortEntry], columns: usize, me: Option<&str>) -> String {
+        let mut ports = ports.to_vec();
+        sort_by_section(&mut ports);
+        render_ports(&ports, columns, HOME, me, &Theme::new(true))
+    }
+
     fn plain(text: &str) -> String {
         anstream::adapter::strip_str(text).to_string()
     }
 
     #[test]
-    fn layout_switches_at_70_and_110_columns() {
-        assert_eq!(layout_for(69), Layout::Compact);
-        assert_eq!(layout_for(70), Layout::Table(MEDIUM_WIDTHS));
+    fn sections_put_servers_first_and_keep_port_order_within_each() {
+        let mut ports = docker_ports();
+        ports[3].process = "nginx".to_owned();
+        ports[1].process = "claude".to_owned();
+        sort_by_section(&mut ports);
+        let order: Vec<(Section, u16)> = ports
+            .iter()
+            .map(|entry| (Section::of(entry), entry.port))
+            .collect();
         assert_eq!(
-            layout_for(96),
-            Layout::Table([5, 8, 7, 16, 10, 16, 7, 8, 8])
-        );
-        assert_eq!(layout_for(109), Layout::Table(MEDIUM_WIDTHS));
-        assert_eq!(layout_for(110), Layout::Table(FULL_WIDTHS));
-        assert_eq!(
-            layout_for(120),
-            Layout::Table([6, 8, 8, 22, 14, 17, 7, 8, 9])
+            order,
+            [
+                // An unknown process is listed with the servers, not hidden below.
+                (Section::Servers, 54764),
+                (Section::Servers, 5432),
+                (Section::Servers, 6379),
+                (Section::Apps, 3000),
+                (Section::System, 80),
+                (Section::System, 5000),
+            ]
         );
     }
 
     #[test]
+    fn row_numbers_are_positions_in_the_sorted_list() {
+        let mut ports = docker_ports();
+        sort_by_section(&mut ports);
+        for columns in [60, 80, 96, 120] {
+            let output = plain(&render(&ports, columns, None));
+            let rows: Vec<Vec<&str>> = output
+                .lines()
+                .map(|line| line.split_whitespace().take(2).collect())
+                .filter(|cells: &Vec<&str>| cells.get(1).is_some_and(|cell| cell.starts_with(':')))
+                .collect();
+            let expected: Vec<Vec<String>> = ports
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| vec![(index + 1).to_string(), format!(":{}", entry.port)])
+                .collect();
+            assert_eq!(rows, expected, "{columns}: {output}");
+        }
+    }
+
+    #[test]
+    fn section_headings_count_ports_and_memory() {
+        let ports = docker_ports();
+        // Docker's own row counts; the container's row is named instead.
+        assert_eq!(
+            section_summary(&ports[4..]),
+            "2 ports · 156 MB RAM + containers"
+        );
+        assert_eq!(section_summary(&ports[4..5]), "1 port");
+        // A process on two ports counts once.
+        let node = ports[1].clone();
+        assert_eq!(
+            section_summary(&[node.clone(), node.clone()]),
+            "2 ports · 207 MB RAM"
+        );
+        // The memory of port 80's process can't be read.
+        assert_eq!(section_summary(&ports[..1]), "1 port");
+        assert_eq!(
+            section_summary(&[ports[0].clone(), node]),
+            "2 ports · at least 207 MB RAM"
+        );
+    }
+
+    #[test]
+    fn tables_fit_the_terminal_at_every_width() {
+        let mut ports = docker_ports();
+        // The longest PID, and enough rows for a three-digit row number.
+        ports[1].pid = 99999;
+        let mut many = ports.clone();
+        many.resize(100, ports[3].clone());
+        for ports in [&ports, &many] {
+            for me in [None, Some("dev")] {
+                for columns in (60..=90).chain([119, 120, 129, 130, 200]) {
+                    let output = plain(&render(ports, columns, me));
+                    for line in output.lines() {
+                        assert!(display_width(line) <= columns, "{columns}: {line}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_tables_put_folders_under_the_rows() {
+        let output = plain(&render(&sample_ports(), 80, None));
+        assert!(!output.contains("FOLDER"), "{output}");
+        assert!(
+            output.lines().any(|line| line.trim() == "~/Developer/app"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn the_address_column_needs_120_columns() {
+        assert!(!plain(&render(&sample_ports(), 119, None)).contains("ADDRESS"));
+        assert!(plain(&render(&sample_ports(), 120, None)).contains("ADDRESS"));
+    }
+
+    #[test]
+    fn only_heavy_use_and_unknown_processes_are_highlighted() {
+        let theme = Theme::new(true);
+        let mut entry = sample_ports().remove(1);
+        for (cpu, expected) in [
+            ("0.0", theme.muted),
+            ("0.1", theme.value),
+            ("49.9", theme.value),
+            ("50.0", theme.warn),
+        ] {
+            entry.cpu_percent = CpuPercent::parse(cpu);
+            assert_eq!(cpu_style(&entry, &theme), expected, "{cpu}");
+        }
+        for (bytes, expected) in [
+            (None, theme.muted),
+            (Some(LARGE_MEMORY_BYTES - 1), theme.value),
+            (Some(LARGE_MEMORY_BYTES), theme.warn),
+        ] {
+            entry.memory_bytes = bytes;
+            assert_eq!(memory_style(&entry, &theme), expected, "{bytes:?}");
+            // Yellow exactly when the text says GB.
+            assert_eq!(expected == theme.warn, memory_text(&entry).ends_with("GB"));
+        }
+        // A container row shows `-`, whatever Docker itself uses.
+        let container = &docker_ports()[4];
+        assert_eq!(cpu_style(container, &theme), theme.muted);
+        assert_eq!(memory_style(container, &theme), theme.muted);
+
+        for label in [
+            Label::Dev,
+            Label::Docker,
+            Label::Db,
+            Label::App,
+            Label::System,
+        ] {
+            assert_ne!(theme.label(label), theme.warn, "{label:?}");
+        }
+        assert_eq!(theme.label(Label::Check), theme.warn);
+    }
+
+    #[test]
     fn compact_view_matches_fixture() {
-        let output = render_ports(&sample_ports(), 60, HOME, None, &Theme::new(true));
+        let output = render(&sample_ports(), 60, None);
         assert_eq!(
             plain(&output),
             include_str!("../tests/fixtures/ports-60.txt")
@@ -680,7 +983,7 @@ mod tests {
 
     #[test]
     fn medium_table_matches_fixture() {
-        let output = render_ports(&sample_ports(), 96, HOME, None, &Theme::new(true));
+        let output = render(&sample_ports(), 96, None);
         assert_eq!(
             plain(&output),
             include_str!("../tests/fixtures/ports-96.txt")
@@ -689,7 +992,7 @@ mod tests {
 
     #[test]
     fn full_table_matches_fixture() {
-        let output = render_ports(&sample_ports(), 120, HOME, None, &Theme::new(true));
+        let output = render(&sample_ports(), 120, None);
         assert_eq!(
             plain(&output),
             include_str!("../tests/fixtures/ports-120.txt")
@@ -697,26 +1000,16 @@ mod tests {
     }
 
     #[test]
-    fn databases_are_labelled_db_and_named_in_the_footer() {
+    fn databases_are_labelled_db() {
         let mut ports = sample_ports();
-        let without_db = plain(&render_ports(&ports, 120, HOME, None, &Theme::new(true)));
-        assert!(without_db.contains("app/check means"), "{without_db}");
-
         ports[1].process = "postgres".to_owned();
         for columns in [60, 96, 120] {
-            let output = plain(&render_ports(
-                &ports,
-                columns,
-                HOME,
-                None,
-                &Theme::new(true),
-            ));
-            assert!(output.contains("app/db/check"), "{columns}: {output}");
+            let output = plain(&render(&ports, columns, None));
             let row = output
                 .lines()
                 .find(|line| line.contains("postgres"))
                 .unwrap_or_else(|| panic!("{columns}: no postgres row"));
-            assert!(row.trim_end_matches(['│', ' ']).ends_with("db"), "{row}");
+            assert!(row.ends_with("  db"), "{row}");
         }
     }
 
@@ -729,63 +1022,31 @@ mod tests {
         ports[0].process = "Code Helper (Plugin)".to_owned();
 
         for columns in [60, 96, 120] {
-            let with_user = plain(&render_ports(
-                &ports,
-                columns,
-                HOME,
-                None,
-                &Theme::new(true),
-            ));
-            let mine = plain(&render_ports(
-                &ports,
-                columns,
-                HOME,
-                Some("dev"),
-                &Theme::new(true),
-            ));
+            let with_user = plain(&render(&ports, columns, None));
+            let mine = plain(&render(&ports, columns, Some("dev")));
             assert!(with_user.contains("USER") || columns == 60, "{columns}");
             assert!(!mine.contains("USER"), "{columns}: {mine}");
-            // PROCESS takes the room: the table is as wide as before.
-            let width = |text: &str| text.lines().map(display_width).max();
-            assert_eq!(width(&with_user), width(&mine), "{columns}");
         }
-        // Wide enough now for the whole name at 120 columns.
-        let mine = plain(&render_ports(
-            &ports,
-            120,
-            HOME,
-            Some("dev"),
-            &Theme::new(true),
-        ));
+        let mine = plain(&render(&ports, 120, Some("dev")));
         assert!(mine.contains("Code Helper (Plugin)"), "{mine}");
 
         // One process of another user brings the column back.
         ports[1].user = "root".to_owned();
-        let mixed = plain(&render_ports(
-            &ports,
-            120,
-            HOME,
-            Some("dev"),
-            &Theme::new(true),
-        ));
+        let mixed = plain(&render(&ports, 120, Some("dev")));
         assert!(mixed.contains("USER") && mixed.contains("root"), "{mixed}");
     }
 
     #[test]
-    fn rows_without_a_useful_folder_have_no_folder_line() {
+    fn lists_without_a_useful_folder_have_no_folder_column() {
         let mut ports = sample_ports();
         for entry in &mut ports {
             entry.cwd = "/".to_owned();
         }
-        let output = plain(&render_ports(&ports, 120, HOME, None, &Theme::new(true)));
-        assert!(!output.contains("FOLDER"), "{output}");
-        assert_eq!(
-            output.lines().filter(|line| line.starts_with('│')).count(),
-            5
-        );
-        // Only the top line has `┬`: every other line meets the bars above it.
-        assert_eq!(output.lines().filter(|line| line.contains('┬')).count(), 1);
-        assert!(output.contains("└──────┴────────┴"), "{output}");
+        for columns in [80, 120] {
+            let output = plain(&render(&ports, columns, None));
+            assert!(!output.contains("FOLDER"), "{output}");
+            assert!(!output.lines().any(|line| line.trim() == "/"), "{output}");
+        }
     }
 
     #[test]
@@ -794,14 +1055,8 @@ mod tests {
         for entry in &mut ports {
             entry.cwd = "/Users/dev/Library/Containers/com.docker.docker/Data".to_owned();
         }
-        for columns in [60, 120] {
-            let output = plain(&render_ports(
-                &ports,
-                columns,
-                HOME,
-                None,
-                &Theme::new(true),
-            ));
+        for columns in [60, 200] {
+            let output = plain(&render(&ports, columns, None));
             let shown = output.matches("com.docker.docker/Data").count();
             let without_container = ports.iter().filter(|p| p.container.is_none()).count();
             assert_eq!(shown, without_container, "{columns}: {output}");
@@ -810,7 +1065,7 @@ mod tests {
 
     #[test]
     fn empty_list_matches_v1() {
-        let output = render_ports(&[], 96, HOME, None, &Theme::new(true));
+        let output = render(&[], 96, None);
         assert_eq!(
             plain(&output),
             include_str!("../tests/fixtures/ports-empty.txt")
@@ -870,7 +1125,7 @@ mod tests {
 
     #[test]
     fn rendered_output_carries_colour_codes() {
-        let output = render_ports(&sample_ports(), 96, HOME, None, &Theme::new(true));
+        let output = render(&sample_ports(), 96, None);
         assert!(output.contains("\u{1b}["));
         assert_ne!(output, plain(&output));
     }
@@ -893,7 +1148,7 @@ mod tests {
         ports[2].cwd = "/tmp/\u{1b}]0;folder\u{7}".to_owned();
 
         for columns in [60, 96, 120] {
-            let output = render_ports(&ports, columns, HOME, None, &Theme::new(true));
+            let output = render(&ports, columns, None);
             for control in ['\u{7}', '\u{9b}', '\r'] {
                 assert!(!output.contains(control), "{columns} columns: {control:?}");
             }
@@ -979,13 +1234,7 @@ mod tests {
     #[test]
     fn docker_rows_show_the_container_and_the_docker_label() {
         for columns in [60, 96, 120] {
-            let output = plain(&render_ports(
-                &docker_ports(),
-                columns,
-                HOME,
-                None,
-                &Theme::new(true),
-            ));
+            let output = plain(&render(&docker_ports(), columns, None));
             let row = |port: &str| {
                 output
                     .lines()
@@ -1002,12 +1251,7 @@ mod tests {
             // No container found: the process name is shown, still labelled docker.
             let without = row(":6379");
             assert!(without.contains("com.docke"), "{without}");
-            assert!(
-                without.trim_end_matches(['│', ' ']).ends_with("docker"),
-                "{without}"
-            );
-
-            assert!(output.contains("app/check/docker"), "{columns} columns");
+            assert!(without.ends_with("docker"), "{without}");
         }
     }
 
@@ -1015,14 +1259,8 @@ mod tests {
     fn local_network_addresses_are_shown_whole() {
         let mut ports = sample_ports();
         ports[1].local_address = "192.168.220.16".to_owned();
-        for columns in [96, 120] {
-            let output = plain(&render_ports(
-                &ports,
-                columns,
-                HOME,
-                None,
-                &Theme::new(true),
-            ));
+        for columns in [120, 200] {
+            let output = plain(&render(&ports, columns, None));
             assert!(output.contains(" 192.168.220.16 "), "{columns}: {output}");
         }
     }
@@ -1078,7 +1316,7 @@ mod tests {
         ports[4].container.as_mut().expect("has a container").name = "w\u{1b}]0;x\u{7}".to_owned();
 
         for columns in [60, 96, 120] {
-            let output = render_ports(&ports, columns, HOME, None, &Theme::new(true));
+            let output = render(&ports, columns, None);
             assert!(!output.contains('\u{7}'), "{columns} columns");
             assert!(plain(&output).contains("w?]0;x?"), "{columns} columns");
         }

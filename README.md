@@ -21,23 +21,16 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
   ║  ⚓ killport  — port manager for devs  ║
   ╚════════════════════════════════════════╝
 
-┌──────┬────────┬────────┬──────────────────────┬──────────────┬─────────────────┬───────┬────────┬─────────┐
-│ #    │ PORT   │ PID    │ PROCESS              │ USER         │ ADDRESS         │ CPU   │ RAM    │ TYPE    │
-│      │ FOLDER                                                                                             │
-├──────┼────────┬────────┬──────────────────────┬──────────────┬─────────────────┬───────┬────────┬─────────┤
-│ 1    │ :3000  │ 42019  │ node                 │ dev          │ 127.0.0.1       │ 11.7% │ 207 MB │ dev     │
-│      │ ~/Developer/shop-web                                                                               │
-├──────┼────────┬────────┬──────────────────────┬──────────────┬─────────────────┬───────┬────────┬─────────┤
-│ 2    │ :5000  │ 604    │ AirPlay Receiver     │ dev          │ 0.0.0.0         │ 0.0%  │ 17 MB  │ system  │
-├──────┼────────┼────────┼──────────────────────┼──────────────┼─────────────────┼───────┼────────┼─────────┤
-│ 3    │ :5432  │ 789    │ postgres             │ postgres     │ 0.0.0.0         │ 0.1%  │ -      │ db      │
-│      │ -                                                                                                  │
-├──────┼────────┬────────┬──────────────────────┬──────────────┬─────────────────┬───────┬────────┬─────────┤
-│ 4    │ :8080  │ 12911  │ java                 │ dev          │ 0.0.0.0         │ 2.4%  │ 1.4 GB │ dev     │
-│      │ ~/Developer/orders-api                                                                             │
-└──────┴────────────────────────────────────────────────────────────────────────────────────────────────────┘
+    #  PORT   PID    PROCESS           USER      FOLDER                  ADDRESS      CPU     RAM  TYPE
+  YOUR SERVERS  3 ports · at least 1.6 GB RAM
+    1  :3000  42019  node              dev       ~/Developer/shop-web    127.0.0.1  11.7%  207 MB  dev
+    2  :5432  789    postgres          postgres  -                       0.0.0.0     0.1%       -  db
+    3  :8080  12911  java              dev       ~/Developer/orders-api  0.0.0.0     2.4%  1.4 GB  dev
 
-  ℹ system/priv are protected · app/db/check means review before killing · 4 ports listening
+  SYSTEM · protected  1 port · 17 MB RAM
+    4  :5000  604    AirPlay Receiver  dev                               0.0.0.0     0.0%   17 MB  system
+
+  ℹ system/priv protected · check unknown, look first · 4 ports
 
 ? Choose an action
   Kill a port
@@ -47,8 +40,9 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 
 ## Features
 
-- **Every listening TCP port in one table:** port, PID, process, user, address, CPU, RAM and a safety label. Process names are the program's full name (`Code Helper (Plugin)`, not `lsof`'s `Code\x20H`). The USER column shows only when some port belongs to another user; otherwise PROCESS gets its room. Narrow terminals get a compact view.
-- **Which project is it?** Under each row is the folder the process runs in, so two `node` servers are easy to tell apart. Rows where it would say nothing have no folder line: system services and app helpers running in `/`, and Docker container rows. `--json` adds the full command line.
+- **Every listening TCP port in one table:** port, PID, process, user, address, CPU, RAM and a safety label. Process names are the program's full name (`Code Helper (Plugin)`, not `lsof`'s `Code\x20H`). The USER column shows only when some port belongs to another user. The table fits itself to your terminal: see [The table](#the-table).
+- **Your servers first:** ports are grouped into your servers, apps and protected system services, each with its port count and memory.
+- **Which project is it?** Each row shows the folder the process runs in, so two `node` servers are easy to tell apart. Rows where it would say nothing leave it empty: system services and app helpers running in `/`, and Docker container rows. `--json` adds the full command line.
 - **CPU and RAM:** see which server is busy or using too much memory before you decide what to stop. RAM is the figure Activity Monitor shows. See [CPU and RAM](#cpu-and-ram).
 - **Safety labels:** each process is marked `dev`, `app`, `db`, `check`, `docker`, `system` or `priv`, so a dev server is easy to tell apart from a database or a system service.
 - **Docker-aware:** a port a container publishes shows the container's name, and killing it stops that container with `docker stop`, not Docker itself.
@@ -128,6 +122,28 @@ Run `killport` in a terminal. After the table comes a menu:
 
 When stdin is not a terminal (in a pipe or a script), killport prints the table and exits without a menu.
 
+### The table
+
+Ports are grouped into sections, each in port order:
+
+1. **YOUR SERVERS:** `dev`, `db`, `docker` and `check` ports. An unknown process (`check`) is listed here, in yellow, so you see it.
+2. **APPS:** `app` ports.
+3. **SYSTEM · protected:** `system` and `priv` ports.
+
+A section's heading adds up the memory of its processes, counting a process on several ports once. `+ containers` means the section also has Docker containers, whose memory killport can't read. `at least` means some other process's memory couldn't be read.
+
+CPU from 50% and RAM from 1 GB are shown in yellow.
+
+What fits depends on the width of your terminal:
+
+| Columns | What you see |
+|---------|--------------|
+| 120 or more | Everything, one line per port |
+| 70 to 119 | No ADDRESS column. Folders go under their rows when there isn't room beside them |
+| Under 70 | The compact view: no ADDRESS, CPU or RAM columns, and folders under their rows |
+
+`--json` always has every value, in port order. Output sent to a pipe or a file is laid out for 120 columns.
+
 ### Direct kill
 
 ```bash
@@ -174,11 +190,9 @@ If `docker ps` names no container for a Docker port (the `docker` command is mis
 - **CPU** is the process's recent average from `ps`, as a percentage of one core, so a process busy on several cores can pass 100%.
 - **RAM** is the process's memory footprint, the figure Activity Monitor shows. It includes compressed memory, so it is often higher than the size `ps` shows.
 
-Both belong to the process, not the port: a process listening on two ports shows the same figures on both rows, so don't add rows up. Child processes, such as a server's workers, aren't included.
+Both belong to the process, not the port: a process listening on two ports shows the same figures on both rows, so don't add rows up (the section headings count it once). Child processes, such as a server's workers, aren't included.
 
 `-` means the figure isn't known. For RAM that is usually a process of another user; `sudo killport` shows it. Rows for a Docker container also show `-`, because the process there is Docker's port forwarder, not the container: use `docker stats` for those.
-
-Terminals narrower than 70 columns get the compact view, which leaves both out.
 
 ### JSON output
 
@@ -370,7 +384,7 @@ That's Docker forwarding a port to a container. With the `docker` command instal
 
 ### Several processes are just `node`
 
-Many dev servers run as plain `node` or `python3`. The folder under each row shows which project a process belongs to, and `killport --json` has the full command line in `command`: a `node` on port 3000 may turn out to be `next-server (v16.4.2)`. `--process` searches both, so `killport --process next` finds it.
+Many dev servers run as plain `node` or `python3`. The folder on each row shows which project a process belongs to, and `killport --json` has the full command line in `command`: a `node` on port 3000 may turn out to be `next-server (v16.4.2)`. `--process` searches both, so `killport --process next` finds it.
 
 A name is cut to `lsof`'s 9 characters only when killport can't read the program, for example another user's process without `sudo`.
 

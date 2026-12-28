@@ -40,7 +40,7 @@ pub fn run(cli: &Cli) -> ExitCode {
             spinner.finish_and_clear();
         }
 
-        let ports = match scanned {
+        let mut ports = match scanned {
             Ok(ports) => ports,
             Err(err) if cli.json => {
                 anstream::eprintln!("{err:#}");
@@ -59,6 +59,8 @@ pub fn run(cli: &Cli) -> ExitCode {
         let output = if cli.json {
             display::render_json(&ports)
         } else {
+            // The menu below picks from the same list, so its row numbers match the table.
+            display::sort_by_section(&mut ports);
             let mut text = display::render_banner(&theme);
             text.push_str(&display::render_ports(
                 &ports,

@@ -581,7 +581,7 @@ fn json_table_and_filter_show_the_container() {
         .success()
         .stdout(predicate::str::contains(FakeDocker::NAME))
         .stdout(predicate::str::contains("docker"))
-        .stdout(predicate::str::contains("app/check/docker"));
+        .stdout(predicate::str::contains("YOUR SERVERS"));
 
     assert!(!docker.stopped_anything(), "{:?}", docker.calls());
 }
