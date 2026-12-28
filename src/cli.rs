@@ -6,12 +6,18 @@ use clap::builder::NonEmptyStringValueParser;
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches, Parser};
 
+use crate::kill::KillTarget;
+
 const EXAMPLES: &str = "\
 Examples:
   killport                 Interactive mode
   killport --port 3000     Filter by port
   killport --process next  Filter by name, command line or folder
   killport --kill 3000     Kill port directly
+  killport --kill 3000 8080
+                           Kill several ports
+  killport --kill 3000-3010
+                           Kill a range, after asking once
   killport --json          Machine-readable output";
 
 /// Parsed command-line flags.
@@ -23,7 +29,7 @@ Examples:
     version = concat!("v", env!("CARGO_PKG_VERSION")),
     // `-v` prints the version (clap's default is `-V`); the flag is added in `command()`.
     disable_version_flag = true,
-    // A repeated flag keeps its last value instead of being an error.
+    // A repeated flag keeps its last value instead of being an error. `--kill` adds up.
     args_override_self = true,
     after_help = EXAMPLES,
 )]
@@ -42,19 +48,24 @@ pub struct Cli {
     )]
     pub process: Option<String>,
 
-    /// Kill the process on a port (non-interactive)
+    /// Kill the process on each port or range (3000-3010), without the menu
     #[arg(
         short,
         long,
-        value_name = "NUM",
-        value_parser = clap::value_parser!(u16).range(1..),
+        value_name = "PORT",
+        num_args = 1..,
+        action = ArgAction::Append,
         conflicts_with = "json",
     )]
-    pub kill: Option<u16>,
+    pub kill: Vec<KillTarget>,
 
     /// Force kill (SIGKILL), use with --kill
     #[arg(short, long, requires = "kill")]
     pub force: bool,
+
+    /// Kill a range without asking first, use with --kill
+    #[arg(short, long, requires = "kill")]
+    pub yes: bool,
 
     /// Permit direct kill for protected system/privileged ports
     #[arg(long)]
@@ -91,8 +102,8 @@ where
     let matches = cmd.try_get_matches_from_mut(args)?;
     let cli = Cli::from_arg_matches(&matches).map_err(|err| err.format(&mut cmd))?;
 
-    if let (Some(port), Some(kill)) = (cli.port, cli.kill)
-        && port != kill
+    if let Some(port) = cli.port
+        && cli.kill.iter().any(|kill| *kill != KillTarget::Port(port))
     {
         return Err(cmd.error(
             ErrorKind::ArgumentConflict,
@@ -143,7 +154,7 @@ mod tests {
         assert_eq!(cli.process.as_deref(), Some("node"));
         assert!(cli.json);
         assert!(cli.allow_protected);
-        assert_eq!(cli.kill, None);
+        assert_eq!(cli.kill, []);
     }
 
     #[test]
@@ -151,7 +162,7 @@ mod tests {
         let cli = parse_args(&["-p", "3000", "-k", "3000", "-f"]).expect("valid arguments");
 
         assert_eq!(cli.port, Some(3000));
-        assert_eq!(cli.kill, Some(3000));
+        assert_eq!(cli.kill, [KillTarget::Port(3000)]);
         assert!(cli.force);
         assert_eq!(error_kind(&["-v"]), ErrorKind::DisplayVersion);
         assert_eq!(error_kind(&["-h"]), ErrorKind::DisplayHelp);
@@ -173,6 +184,42 @@ mod tests {
     fn repeated_flag_keeps_the_last_value() {
         let cli = parse_args(&["--port", "3000", "--port", "4000"]).expect("valid arguments");
         assert_eq!(cli.port, Some(4000));
+    }
+
+    #[test]
+    fn kill_takes_several_ports_and_ranges() {
+        let expected = [
+            KillTarget::Port(3000),
+            KillTarget::Range(4000, 4010),
+            KillTarget::Port(8080),
+        ];
+        for args in [
+            &["--kill", "3000", "4000-4010", "8080", "--force"][..],
+            // Repeating the flag adds to the list rather than dropping earlier ports.
+            &["--kill", "3000", "-k", "4000-4010", "8080", "--force"],
+        ] {
+            let cli = parse_args(args).expect("valid arguments");
+            assert_eq!(cli.kill, expected, "{args:?}");
+            assert!(cli.force);
+        }
+    }
+
+    #[test]
+    fn rejects_bad_ranges() {
+        for range in [
+            "3010-3000",
+            "3000-",
+            "-3000",
+            "0-10",
+            "3000-65536",
+            "3000-3005-3010",
+            "3000-abc",
+        ] {
+            assert_usage_error(&["--kill", range]);
+            assert_usage_error(&["--kill", "3000", range]);
+        }
+        let err = parse_args(&["--kill", "3010-3000"]).expect_err("backwards range");
+        assert!(err.to_string().contains("3000-3010"), "{err}");
     }
 
     /// Usage errors exit with code 2.
@@ -203,6 +250,13 @@ mod tests {
     }
 
     #[test]
+    fn yes_requires_kill() {
+        assert_eq!(error_kind(&["--yes"]), ErrorKind::MissingRequiredArgument);
+        let cli = parse_args(&["--kill", "3000-3010", "-y"]).expect("valid arguments");
+        assert!(cli.yes);
+    }
+
+    #[test]
     fn port_and_kill_must_match() {
         let err = parse_args(&["--port", "3000", "--kill", "8080"]).expect_err("ports differ");
 
@@ -212,6 +266,10 @@ mod tests {
                 .contains("--port and --kill must refer to the same port")
         );
         assert!(parse_args(&["--port", "3000", "--kill", "3000"]).is_ok());
+        for kill in [&["3000", "3001"][..], &["3000-3010"]] {
+            let args = [&["--port", "3000", "--kill"][..], kill].concat();
+            assert_eq!(error_kind(&args), ErrorKind::ArgumentConflict, "{args:?}");
+        }
     }
 
     #[test]

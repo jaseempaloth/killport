@@ -112,7 +112,7 @@ impl Theme {
     }
 
     /// The colour of a TYPE label. Only `check`, an unknown process, has the warning colour.
-    fn label(&self, label: Label) -> Style {
+    pub fn label(&self, label: Label) -> Style {
         match label {
             Label::Dev => self.accent,
             Label::Docker => self.container,
