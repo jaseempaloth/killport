@@ -712,7 +712,7 @@ pub fn printable(text: &str) -> String {
 }
 
 /// Cuts `text` to at most `max` characters, ending with `…` when it was cut.
-fn truncate(text: &str, max: usize) -> String {
+pub fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }

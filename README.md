@@ -48,6 +48,7 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 - **Docker-aware:** a port a container publishes shows the container's name, and killing it stops that container with `docker stop`, not Docker itself.
 - **Interactive menu:** pick a row, confirm, and killport stops it. Anything that isn't a known dev server asks a second time.
 - **Several ports at once:** `--kill 3000 8080` stops both, and `--kill 3000-3010` stops whatever is in that range, after listing it and asking once.
+- **Asks before killing the unknown:** in a terminal, `--kill` on a process killport doesn't recognise shows its command line and asks first.
 - **Scriptable:** `--kill <port>` kills without a menu, `--json` prints machine-readable output, and exit codes tell scripts what happened.
 - **Gentle by default:** sends SIGTERM and waits up to 3 seconds for a clean shutdown before suggesting SIGKILL.
 - **Filters:** narrow the list with `--port`, or with `--process`, which also searches the full command line and folder: `--process next` finds a `node` that is really Next.js.
@@ -101,7 +102,7 @@ killport --process node
 # Find a project's server by its folder or command line
 killport --process shop-web
 
-# Kill whatever is on port 3000, no menu
+# Kill what is on port 3000, no menu
 killport --kill 3000
 
 # Kill what is on several ports, or on a range of them
@@ -167,6 +168,22 @@ killport --kill 3000 --force
 
 `--force` sends SIGKILL straight away.
 
+### Unknown processes
+
+When killport doesn't recognise the process on a port (label `check`), it shows the command line and asks first. That line often says what the process is, such as an SSH tunnel and the server it leads to:
+
+```
+  Unknown process:
+    :8080 ssh (PID 4312) in ~ check
+      ssh -N -L 8080:localhost:80 my-server
+
+? Stop it? (y/N)
+```
+
+With several ports it asks once for all of them, and "no" kills nothing. `--yes` skips the question; `--force` doesn't.
+
+killport asks only when a person can see the question and answer it. When its input or error output isn't a terminal, as in a scheduled job or with `2>/dev/null`, it kills the process without asking and doesn't print the command line. A script you start in a terminal is still asked, and one run in the background with `&` stops to wait for you, so give those `--yes`.
+
 ### Several ports and ranges
 
 ```bash
@@ -185,7 +202,7 @@ A range can match more than you meant, so killport first lists what it found and
 ? Stop all 2? (y/N)
 ```
 
-`--yes` skips that question. Outside a terminal killport can't ask, so a range without `--yes` kills nothing and exits with code 1. `--yes` doesn't answer the SIGKILL question; use `--force` for that.
+`--yes` skips that question. When killport can't ask, in a scheduled job or with `2>/dev/null` for example, a range without `--yes` kills nothing and exits with code 1. `--yes` doesn't answer the SIGKILL question; use `--force` for that.
 
 Safety labels apply to every port: a protected process is refused and the rest are still killed. One that is refused on one port, such as 80, is not killed through another port in the same command. Add `--process` to kill only matching processes in a range:
 
@@ -284,7 +301,7 @@ killport [options]
 | `--process` | | `<text>` | Show only processes whose name, full command line, folder or Docker container name contains the text, ignoring case. Alias: `--proc` |
 | `--kill` | `-k` | `<port or range>...` | Kill the process listening on each port, or stop the Docker container that publishes it, without the menu. Takes several ports and ranges such as `3000-3010` |
 | `--force` | `-f` | | Send SIGKILL instead of SIGTERM (`docker kill` instead of `docker stop`). Needs `--kill` |
-| `--yes` | `-y` | | Kill a range without asking first. Needs `--kill` |
+| `--yes` | `-y` | | Kill a range or an unknown process without asking first. Needs `--kill` |
 | `--allow-protected` | | | Allow `--kill` on a protected process |
 | `--json` | | | Print the port list as JSON |
 | `--help` | `-h` | | Show help |
@@ -295,7 +312,7 @@ killport [options]
 | Code | Meaning |
 |------|---------|
 | `0` | Success |
-| `1` | For any `--kill` port: no process on it, killport refused it (protected, or a Docker port with no container), or the kill or `docker stop` failed. Also when a range wasn't confirmed, the scan failed, or the OS isn't supported |
+| `1` | For any `--kill` port: no process on it, killport refused it (protected, or a Docker port with no container), or the kill or `docker stop` failed. Also when you answered no, a range couldn't be confirmed, the scan failed, or the OS isn't supported |
 | `2` | Invalid flags or values |
 
 ### Safety labels
@@ -305,7 +322,7 @@ killport [options]
 | `dev` | Name starts with a common dev server (`node`, `python`, `java`, `ruby`, `php`, `deno`, `bun`, `cargo`, `go`, `rails`, `vite`) | Kills |
 | `app` | An app or app helper (browsers, Electron, editor helpers, Claude Code, T3 Code) | Kills |
 | `db` | A database server: `postgres`, `mysqld`, `mariadbd`, `redis-server`, `valkey-server`, `mongod`, `mongos`, `memcached`, `clickhouse`, `cockroach` | Kills |
-| `check` | Unknown process | Kills |
+| `check` | Unknown process | Asks first in a terminal, otherwise kills |
 | `docker` | Docker Desktop's port forwarder (`com.docker.backend`), on any port | Stops the container; refuses if no container was found, even with `--allow-protected` |
 | `system` | A known macOS system service, such as AirPlay Receiver on ports 5000 and 7000 | Refuses |
 | `priv` | Port below 1024 | Refuses |
@@ -381,7 +398,7 @@ killport is a local, read-then-act tool.
 - **No network:** no telemetry, no analytics, no update checks. The `docker` command it runs talks to your Docker daemon, usually over a local socket.
 - **No files:** no config files, logs or temp files.
 - **Nothing left running:** it runs, shows results and exits.
-- **No secrets:** it reads no credentials. The environment variables it looks at are terminal and colour settings, such as `NO_COLOR`, `CLICOLOR`, `COLORTERM` and `TERM`, and `HOME` to show folders as `~`. Command lines can hold secrets passed as arguments (`--token=...`), as anyone running `ps` can see; killport prints them only in `--json`, never in the table.
+- **No secrets:** it reads no credentials. The environment variables it looks at are terminal and colour settings, such as `NO_COLOR`, `CLICOLOR`, `COLORTERM` and `TERM`, and `HOME` to show folders as `~`. Command lines can hold secrets passed as arguments (`--token=...`), as anyone running `ps` can see; killport prints them only in `--json` and when it asks about an unknown process, never in the table.
 - **Never a process group:** it only signals single positive PIDs, never 0 or a negative number, which `kill` would apply to whole process groups.
 - **Never Docker itself:** a port owned by Docker's port forwarder is never signalled; killport stops the container or refuses.
 - **Names can't take over your terminal:** process, user, address, command, folder and container names, and Docker's error messages, come from other programs, so control characters in them are shown as `?`.
@@ -433,7 +450,7 @@ killport supports **macOS** only. On Linux, try `ss -tlnp`; on Windows, try `net
 Free port 3000 in a script, whatever is on it:
 
 ```bash
-killport --kill 3000 --force 2>/dev/null || true
+killport --kill 3000 --force --yes 2>/dev/null || true
 ```
 
 Free a range of dev ports in a script:
@@ -453,7 +470,7 @@ Check whether a port is free before starting a server:
 ```bash
 if [ "$(killport --json --port 3000 | jq length)" -gt 0 ]; then
   echo "Port 3000 is taken"
-  killport --kill 3000
+  killport --kill 3000 --yes
 fi
 ```
 

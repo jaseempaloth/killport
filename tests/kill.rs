@@ -4,12 +4,16 @@
 //! The listener is this test binary run again with [`HELPER_ENV`] set: the
 //! `listener_helper` test then binds a free port, prints it, and waits to be killed.
 //!
+//! [`answer_in_terminal`] gives killport a pretend terminal, for tests of its questions.
+//!
 //! Docker tests never run the real `docker`: [`FakeDocker`] puts a script of that name
 //! first on killport's PATH.
 
-use std::fs;
-use std::io::{BufRead, BufReader};
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -21,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 
 const HELPER_ENV: &str = "KILLPORT_TEST_LISTENER";
 const SIGINT: i32 = 2;
@@ -234,6 +239,152 @@ fn killport() -> Command {
     command
 }
 
+/// Runs killport in a pretend terminal and types `answer` when it asks a question. With
+/// `hide_stderr`, stderr is discarded, as with `2>/dev/null`. Returns the exit code and
+/// what the terminal showed.
+fn answer_in_terminal(args: &[&str], answer: &str, hide_stderr: bool) -> (Option<i32>, String) {
+    let terminal = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("open a terminal");
+    grantpt(&terminal).expect("grant the terminal");
+    unlockpt(&terminal).expect("unlock the terminal");
+    let name = ptsname(&terminal, Vec::new()).expect("terminal name");
+    let open_end = || {
+        File::options()
+            .read(true)
+            .write(true)
+            .open(OsStr::from_bytes(name.to_bytes()))
+            .map(Stdio::from)
+            .expect("open the terminal's program end")
+    };
+    // The command holds the program end, so it goes out of scope as soon as it has started.
+    let mut child = StdCommand::new(env!("CARGO_BIN_EXE_killport"))
+        .args(args)
+        .env("NO_COLOR", "1")
+        .stdin(open_end())
+        .stdout(open_end())
+        .stderr(if hide_stderr {
+            Stdio::null()
+        } else {
+            open_end()
+        })
+        .spawn()
+        .expect("start killport");
+
+    let mut terminal = File::from(terminal);
+    let mut screen = terminal.try_clone().expect("second handle to the terminal");
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        // Reading ends or fails once killport has exited.
+        while let Ok(count @ 1..) = screen.read(&mut buffer) {
+            if sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut shown = Vec::new();
+    let mut answered = false;
+    loop {
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(bytes) => shown.extend(bytes),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Best effort: the test is failing anyway.
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "killport did not exit within 10 seconds: {}",
+                    String::from_utf8_lossy(&shown)
+                );
+            }
+        }
+        if !answered && String::from_utf8_lossy(&shown).contains("(y/N)") {
+            terminal
+                .write_all(answer.as_bytes())
+                .expect("type the answer");
+            answered = true;
+        }
+    }
+    let code = child.wait().expect("wait for killport").code();
+    (code, String::from_utf8_lossy(&shown).into_owned())
+}
+
+#[test]
+fn an_unknown_process_is_killed_only_after_a_yes() {
+    let dir = ScratchDir::new("ask");
+    let mut listener = Listener::start_copy(&dir.0, "unknown-tool", "1");
+    let port = listener.port.to_string();
+
+    // Enter, no and Esc.
+    for answer in ["\r", "n\r", "\u{1b}"] {
+        // `--force` says how to kill, not whether to.
+        for args in [&["--kill", &port][..], &["--kill", &port, "--force"]] {
+            let (code, screen) = answer_in_terminal(args, answer, false);
+            assert_eq!(code, Some(1), "{args:?} {answer:?}: {screen}");
+            assert!(screen.contains("Unknown process:"), "{screen}");
+            assert!(screen.contains("listener_helper"), "{screen}");
+            assert!(screen.contains("Cancelled."), "{screen}");
+            assert!(listener.is_running(), "{args:?} {answer:?}: {screen}");
+        }
+    }
+
+    let (code, screen) = answer_in_terminal(&["--kill", &port], "y\r", false);
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(screen.contains("Killed unknown-tool"), "{screen}");
+    assert_eq!(listener.wait_for_exit().signal(), Some(SIGTERM));
+}
+
+#[test]
+fn yes_skips_the_question_about_an_unknown_process() {
+    let dir = ScratchDir::new("ask-yes");
+    let mut listener = Listener::start_copy(&dir.0, "unknown-tool", "1");
+
+    let args = ["--kill", &listener.port.to_string(), "--yes"];
+    let (code, screen) = answer_in_terminal(&args, "n\r", false);
+
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(!screen.contains("(y/N)"), "{screen}");
+    assert_eq!(listener.wait_for_exit().signal(), Some(SIGTERM));
+}
+
+#[test]
+fn one_no_leaves_every_port_running_and_known_processes_do_not_ask() {
+    let dir = ScratchDir::new("ask-several");
+    let unknown = Listener::start_copy(&dir.0, "unknown-tool", "1");
+    let mut known = Listener::start_copy(&dir.0, "node-server", "1");
+    let (unknown_port, known_port) = (unknown.port.to_string(), known.port.to_string());
+
+    let args = ["--kill", &known_port, &unknown_port];
+    let (code, screen) = answer_in_terminal(&args, "n\r", false);
+    assert_eq!(code, Some(1), "{screen}");
+    assert!(screen.contains("Stop all 2?"), "{screen}");
+    assert!(unknown.is_running() && known.is_running(), "{screen}");
+
+    let (code, screen) = answer_in_terminal(&["--kill", &known_port], "n\r", false);
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(!screen.contains("(y/N)"), "{screen}");
+    assert_eq!(known.wait_for_exit().signal(), Some(SIGTERM));
+}
+
+/// Questions are drawn on stderr. Waiting for an answer to a hidden one would hang.
+#[test]
+fn a_question_nobody_can_see_is_not_asked() {
+    let dir = ScratchDir::new("ask-hidden");
+    let mut listener = Listener::start_copy(&dir.0, "unknown-tool", "1");
+    let port = listener.port.to_string();
+
+    let range = format!("{port}-{port}");
+    let args = ["--kill", &range, "--process", &dir.name()];
+    let (code, screen) = answer_in_terminal(&args, "", true);
+    assert_eq!(code, Some(1), "{screen}");
+    assert!(listener.is_running(), "{screen}");
+
+    let (code, screen) = answer_in_terminal(&["--kill", &port], "", true);
+    assert_eq!(code, Some(0), "{screen}");
+    assert_eq!(listener.wait_for_exit().signal(), Some(SIGTERM));
+}
+
 #[test]
 fn kill_stops_the_listener_with_sigterm() {
     let mut listener = Listener::start();
@@ -249,6 +400,29 @@ fn kill_stops_the_listener_with_sigterm() {
             listener_folder(),
             listener.port
         )));
+
+    assert_eq!(listener.wait_for_exit().signal(), Some(SIGTERM));
+}
+
+/// Scripts can't answer a question, so a port they name is killed as before, even when
+/// the process is unknown. Its command line may hold secrets, so it stays out of the output.
+#[test]
+fn an_unknown_process_is_killed_without_a_question_outside_a_terminal() {
+    let dir = ScratchDir::new("unknown");
+    let mut listener = Listener::start_copy(&dir.0, "unknown-tool", "1");
+    assert_eq!(
+        killport::safety::classify(listener.port, "unknown-tool"),
+        killport::safety::Label::Check
+    );
+
+    killport()
+        .args(["--kill", &listener.port.to_string()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Killed unknown-tool"))
+        .stdout(predicate::str::contains("listener_helper").not())
+        .stderr(predicate::str::contains("Unknown process").not())
+        .stderr(predicate::str::contains("listener_helper").not());
 
     assert_eq!(listener.wait_for_exit().signal(), Some(SIGTERM));
 }
@@ -427,6 +601,7 @@ fn a_range_needs_yes_when_it_cannot_ask() {
         .code(1)
         .stdout("")
         .stderr(predicate::str::contains("In use:"))
+        .stderr(predicate::str::contains("listener_helper").not())
         .stderr(predicate::str::contains(format!("(PID {})", listener.pid)))
         .stderr(predicate::str::contains("Re-run with --yes"));
     assert!(listener.is_running());
