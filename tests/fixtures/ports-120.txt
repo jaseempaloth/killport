@@ -1,18 +1,13 @@
-┌──────┬──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┐
-│ #    │ PORT     │ PID      │ PROCESS              │ USER         │ ADDRESS            │ PROTO  │ TYPE     │
-│      │ FOLDER                                                                                             │
-├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
-│ 1    │ :80      │ 1        │ nginx                │ root         │ 0.0.0.0            │ TCP    │ priv     │
-├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
-│ 2    │ :3000    │ 12345    │ node                 │ dev          │ 127.0.0.1          │ TCP    │ dev      │
-│      │ ~/Developer/app                                                                                    │
-├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
-│ 3    │ :5000    │ 916      │ ControlCe            │ jaseempaloth │ 0.0.0.0            │ TCP6   │ system   │
-│      │ -                                                                                                  │
-├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
-│ 4    │ :54764   │ 36373    │ language_server_wit… │ a_very_long… │ fe80::1234:5678:9… │ TCP6   │ app      │
-│      │ …y/Application Support/Code/User/workspaceStorage/0123456789abcdef0123456789abcdef/language-server │
-└──────┴────────────────────────────────────────────────────────────────────────────────────────────────────┘
+    #  PORT    PID    PROCESS               USER          FOLDER                  ADDRESS            CPU     RAM  TYPE
+  YOUR SERVERS  1 port · 207 MB RAM
+    1  :3000   12345  node                  dev           ~/Developer/app         127.0.0.1        11.7%  207 MB  dev
 
-  ℹ system/priv are protected · app/check means review before killing · 4 ports listening
+  APPS  1 port · 1.4 GB RAM
+    2  :54764  36373  language_server_wit…  a_very_long…  …bcdef/language-server  fe80::1234:567…  1312%  1.4 GB  app
+
+  SYSTEM · protected  2 ports · at least <1 MB RAM
+    3  :80     1      nginx                 root                                  0.0.0.0           0.0%       -  priv
+    4  :5000   916    ControlCe             jaseempaloth  -                       0.0.0.0           0.2%   <1 MB  system
+
+  ℹ system/priv protected · check unknown, look first · 4 ports
 

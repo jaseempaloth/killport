@@ -32,7 +32,7 @@ const SLOW_SHUTDOWN: Duration = Duration::from_secs(1);
 
 /// Not a real test: runs only as the listener started by [`Listener::start`].
 /// With `KILLPORT_TEST_LISTENER=slow` it exits [`SLOW_SHUTDOWN`] after SIGTERM, like a
-/// server closing its connections.
+/// server closing its connections. With `pair` it also listens on the next port up.
 #[test]
 fn listener_helper() {
     let Some(mode) = std::env::var_os(HELPER_ENV) else {
@@ -40,6 +40,14 @@ fn listener_helper() {
     };
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind a free port");
     let port = listener.local_addr().expect("local address").port();
+
+    if mode == "pair" {
+        let (first, _listeners) = bind_two_ports_in_a_row();
+        println!("LISTENING {first}");
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
 
     if mode == "slow" {
         let terminated = Arc::new(AtomicBool::new(false));
@@ -57,6 +65,20 @@ fn listener_helper() {
     loop {
         thread::sleep(Duration::from_secs(60));
     }
+}
+
+/// Binds a free port and the port after it. Returns the first one.
+fn bind_two_ports_in_a_row() -> (u16, [TcpListener; 2]) {
+    for _ in 0..100 {
+        let first = TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+        let port = first.local_addr().expect("local address").port();
+        if let Some(next) = port.checked_add(1)
+            && let Ok(second) = TcpListener::bind(("127.0.0.1", next))
+        {
+            return (port, [first, second]);
+        }
+    }
+    panic!("no two free ports in a row");
 }
 
 /// A listener process owned by one test.
@@ -80,21 +102,33 @@ impl Listener {
 
     /// A listener that ignores SIGTERM. An ignored signal stays ignored across `exec`.
     fn start_ignoring_sigterm() -> Self {
+        let program = std::env::current_exe().expect("test binary path");
+        Self::spawn(Self::ignoring_sigterm(&program), "1")
+    }
+
+    /// Runs `program` with SIGTERM ignored.
+    fn ignoring_sigterm(program: &Path) -> StdCommand {
         let mut command = StdCommand::new("sh");
         command
             .arg("-c")
             .arg("trap '' TERM; exec \"$0\" \"$@\"")
-            .arg(std::env::current_exe().expect("test binary path"));
-        Self::spawn(command, "1")
+            .arg(program);
+        command
     }
 
     /// A listener run from a copy of this test binary named `com.docker.backend`, so
     /// killport sees Docker Desktop's port forwarder.
     fn start_as_docker_forwarder(dir: &Path) -> Self {
-        let copy = dir.join("com.docker.backend");
+        Self::start_copy(dir, "com.docker.backend", "1")
+    }
+
+    /// A listener run from a copy of this test binary in `dir`. Tests that kill a range
+    /// filter by that folder, so they can't reach any other process on this computer.
+    fn start_copy(dir: &Path, name: &str, mode: &str) -> Self {
+        let copy = dir.join(name);
         fs::copy(std::env::current_exe().expect("test binary path"), &copy)
             .expect("copy the test binary");
-        Self::spawn(StdCommand::new(copy), "1")
+        Self::spawn(StdCommand::new(copy), mode)
     }
 
     fn helper_command() -> StdCommand {
@@ -312,6 +346,135 @@ fn port_with_no_listener_is_an_error() {
 }
 
 #[test]
+fn several_ports_are_killed_in_one_go() {
+    let mut first = Listener::start();
+    let mut second = Listener::start();
+
+    killport()
+        .args(["--kill", &first.port.to_string(), &second.port.to_string()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("on port :{}", first.port)))
+        .stdout(predicate::str::contains(format!(
+            "on port :{}",
+            second.port
+        )));
+
+    assert_eq!(first.wait_for_exit().signal(), Some(SIGTERM));
+    assert_eq!(second.wait_for_exit().signal(), Some(SIGTERM));
+}
+
+#[test]
+fn a_free_port_in_the_list_fails_but_the_rest_are_killed() {
+    let dir = ScratchDir::new("free-port");
+    let mut listener = Listener::start_copy(&dir.0, "killport-listed", "1");
+    let free = TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("find a free port")
+        .port();
+
+    killport()
+        .args(["--kill", &free.to_string(), &listener.port.to_string()])
+        .args(["--process", &dir.name()])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(format!(
+            "on port :{}",
+            listener.port
+        )))
+        .stderr(predicate::str::contains(format!(
+            "No process found listening on port :{free}"
+        )));
+
+    assert_eq!(listener.wait_for_exit().signal(), Some(SIGTERM));
+}
+
+#[test]
+fn a_process_on_two_ports_is_killed_once() {
+    let dir = ScratchDir::new("pair");
+    let mut listener = Listener::start_copy(&dir.0, "killport-pair", "pair");
+    let next = listener.port + 1;
+
+    killport()
+        .args(["--kill", &listener.port.to_string(), &next.to_string()])
+        .args(["--process", &dir.name()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "on port :{}",
+            listener.port
+        )))
+        .stdout(predicate::str::contains(format!("on port :{next}")))
+        // Reported for both ports, not as "already exited" for the second.
+        .stdout(predicate::str::contains("Killed ").count(2));
+
+    assert_eq!(listener.wait_for_exit().signal(), Some(SIGTERM));
+}
+
+#[test]
+fn a_range_needs_yes_when_it_cannot_ask() {
+    let dir = ScratchDir::new("range");
+    let mut listener = Listener::start_copy(&dir.0, "killport-range", "pair");
+    let range = format!("{}-{}", listener.port, listener.port + 1);
+    let kill_range = || {
+        let mut command = killport();
+        command.args(["--kill", &range, "--process", &dir.name()]);
+        command
+    };
+
+    kill_range()
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("In use:"))
+        .stderr(predicate::str::contains(format!("(PID {})", listener.pid)))
+        .stderr(predicate::str::contains("Re-run with --yes"));
+    assert!(listener.is_running());
+
+    kill_range().arg("--yes").assert().success();
+    assert_eq!(listener.wait_for_exit().signal(), Some(SIGTERM));
+}
+
+#[test]
+fn a_process_that_survives_is_reported_on_each_port() {
+    let dir = ScratchDir::new("survivor");
+    let copy = dir.0.join("killport-survivor");
+    fs::copy(std::env::current_exe().expect("test binary path"), &copy)
+        .expect("copy the test binary");
+    let listener = Listener::spawn(Listener::ignoring_sigterm(&copy), "pair");
+    let next = listener.port + 1;
+
+    killport()
+        .args(["--kill", &listener.port.to_string(), &next.to_string()])
+        .args(["--process", &dir.name()])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains(format!(
+            "on port :{}",
+            listener.port
+        )))
+        .stderr(predicate::str::contains(format!(
+            "Port :{next} is still in use by the same process"
+        )));
+
+    assert!(listener.is_running());
+}
+
+#[test]
+fn an_empty_range_is_an_error() {
+    killport()
+        .args(["--kill", "3000-3010"])
+        .args(["--process", "no-such-process-name-for-killport-tests"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "No process found listening on ports :3000-3010",
+        ));
+}
+
+#[test]
 fn process_filter_finds_what_to_kill_by_its_command_line() {
     // The listener's name is the test binary's, cut to 9 characters; only its command
     // line holds `listener_helper`.
@@ -367,6 +530,12 @@ impl ScratchDir {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).expect("create the scratch directory");
         Self(path)
+    }
+
+    /// The folder's own name, which no other process's command line contains.
+    fn name(&self) -> String {
+        let name = self.0.file_name().expect("the directory has a name");
+        name.to_string_lossy().into_owned()
     }
 }
 
@@ -581,7 +750,7 @@ fn json_table_and_filter_show_the_container() {
         .success()
         .stdout(predicate::str::contains(FakeDocker::NAME))
         .stdout(predicate::str::contains("docker"))
-        .stdout(predicate::str::contains("app/check/docker"));
+        .stdout(predicate::str::contains("YOUR SERVERS"));
 
     assert!(!docker.stopped_anything(), "{:?}", docker.calls());
 }

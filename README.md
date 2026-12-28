@@ -21,23 +21,16 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
   ║  ⚓ killport  — port manager for devs  ║
   ╚════════════════════════════════════════╝
 
-┌──────┬──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┐
-│ #    │ PORT     │ PID      │ PROCESS              │ USER         │ ADDRESS            │ PROTO  │ TYPE     │
-│      │ FOLDER                                                                                             │
-├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
-│ 1    │ :3000    │ 42019    │ node                 │ dev          │ 127.0.0.1          │ TCP    │ dev      │
-│      │ ~/Developer/shop-web                                                                               │
-├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
-│ 2    │ :5000    │ 604      │ AirPlay Receiver     │ dev          │ 0.0.0.0            │ TCP    │ system   │
-├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
-│ 3    │ :5432    │ 789      │ postgres             │ postgres     │ 0.0.0.0            │ TCP    │ db       │
-│      │ -                                                                                                  │
-├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
-│ 4    │ :8080    │ 12911    │ java                 │ dev          │ 0.0.0.0            │ TCP    │ dev      │
-│      │ ~/Developer/orders-api                                                                             │
-└──────┴────────────────────────────────────────────────────────────────────────────────────────────────────┘
+    #  PORT   PID    PROCESS           USER      FOLDER                  ADDRESS      CPU     RAM  TYPE
+  YOUR SERVERS  3 ports · at least 1.6 GB RAM
+    1  :3000  42019  node              dev       ~/Developer/shop-web    127.0.0.1  11.7%  207 MB  dev
+    2  :5432  789    postgres          postgres  -                       0.0.0.0     0.1%       -  db
+    3  :8080  12911  java              dev       ~/Developer/orders-api  0.0.0.0     2.4%  1.4 GB  dev
 
-  ℹ system/priv are protected · app/db/check means review before killing · 4 ports listening
+  SYSTEM · protected  1 port · 17 MB RAM
+    4  :5000  604    AirPlay Receiver  dev                               0.0.0.0     0.0%   17 MB  system
+
+  ℹ system/priv protected · check unknown, look first · 4 ports
 
 ? Choose an action
   Kill a port
@@ -47,11 +40,14 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 
 ## Features
 
-- **Every listening TCP port in one table:** port, PID, process, user, address, protocol and a safety label. Process names are the program's full name (`Code Helper (Plugin)`, not `lsof`'s `Code\x20H`). The USER column shows only when some port belongs to another user; otherwise PROCESS gets its room. Narrow terminals get a compact view.
-- **Which project is it?** Under each row is the folder the process runs in, so two `node` servers are easy to tell apart. Rows where it would say nothing have no folder line: system services and app helpers running in `/`, and Docker container rows. `--json` adds the full command line.
+- **Every listening TCP port in one table:** port, PID, process, user, address, CPU, RAM and a safety label. Process names are the program's full name (`Code Helper (Plugin)`, not `lsof`'s `Code\x20H`). The USER column shows only when some port belongs to another user. The table fits itself to your terminal: see [The table](#the-table).
+- **Your servers first:** ports are grouped into your servers, apps and protected system services, each with its port count and memory.
+- **Which project is it?** Each row shows the folder the process runs in, so two `node` servers are easy to tell apart. Rows where it would say nothing leave it empty: system services and app helpers running in `/`, and Docker container rows. `--json` adds the full command line.
+- **CPU and RAM:** see which server is busy or using too much memory before you decide what to stop. RAM is the figure Activity Monitor shows. See [CPU and RAM](#cpu-and-ram).
 - **Safety labels:** each process is marked `dev`, `app`, `db`, `check`, `docker`, `system` or `priv`, so a dev server is easy to tell apart from a database or a system service.
 - **Docker-aware:** a port a container publishes shows the container's name, and killing it stops that container with `docker stop`, not Docker itself.
 - **Interactive menu:** pick a row, confirm, and killport stops it. Anything that isn't a known dev server asks a second time.
+- **Several ports at once:** `--kill 3000 8080` stops both, and `--kill 3000-3010` stops whatever is in that range, after listing it and asking once.
 - **Scriptable:** `--kill <port>` kills without a menu, `--json` prints machine-readable output, and exit codes tell scripts what happened.
 - **Gentle by default:** sends SIGTERM and waits up to 3 seconds for a clean shutdown before suggesting SIGKILL.
 - **Filters:** narrow the list with `--port`, or with `--process`, which also searches the full command line and folder: `--process next` finds a `node` that is really Next.js.
@@ -87,6 +83,7 @@ cargo install --path .
 
 - macOS
 - `lsof` and `ps` (built into macOS).
+- To build from source: Apple's command line tools (`xcode-select --install`).
 - Optional: the `docker` command, to name and stop the containers behind Docker ports.
 
 ## Quick start
@@ -107,6 +104,10 @@ killport --process shop-web
 # Kill whatever is on port 3000, no menu
 killport --kill 3000
 
+# Kill what is on several ports, or on a range of them
+killport --kill 3000 8080
+killport --kill 3000-3010
+
 # Stop the Docker container that publishes port 5432
 killport --kill 5432
 
@@ -126,6 +127,28 @@ Run `killport` in a terminal. After the table comes a menu:
 
 When stdin is not a terminal (in a pipe or a script), killport prints the table and exits without a menu.
 
+### The table
+
+Ports are grouped into sections, each in port order:
+
+1. **YOUR SERVERS:** `dev`, `db`, `docker` and `check` ports. An unknown process (`check`) is listed here, in yellow, so you see it.
+2. **APPS:** `app` ports.
+3. **SYSTEM · protected:** `system` and `priv` ports.
+
+A section's heading adds up the memory of its processes, counting a process on several ports once. `+ containers` means the section also has Docker containers, whose memory killport can't read. `at least` means some other process's memory couldn't be read.
+
+CPU from 50% and RAM from 1 GB are shown in yellow.
+
+What fits depends on the width of your terminal:
+
+| Columns | What you see |
+|---------|--------------|
+| 120 or more | Everything, one line per port |
+| 70 to 119 | No ADDRESS column. Folders go under their rows when there isn't room beside them |
+| Under 70 | The compact view: no ADDRESS, CPU or RAM columns, and folders under their rows |
+
+`--json` always has every value, in port order. Output sent to a pipe or a file is laid out for 120 columns.
+
 ### Direct kill
 
 ```bash
@@ -143,6 +166,32 @@ killport --kill 3000 --force
 ```
 
 `--force` sends SIGKILL straight away.
+
+### Several ports and ranges
+
+```bash
+killport --kill 3000 8080 4000-4010
+```
+
+Give `--kill` as many ports and ranges as you like. A range means every process on its ports; a port on its own means one process, the one with the lowest PID if several listen on it. Free ports inside a range are ignored; a port you name yourself that nothing listens on is an error, and so is a range with nothing in it. The other ports are still killed.
+
+A range can match more than you meant, so killport first lists what it found and asks once:
+
+```
+  In use:
+    :3000 node (PID 42019) in ~/Developer/shop-web dev
+    :3001 node (PID 42044) in ~/Developer/orders-api dev
+
+? Stop all 2? (y/N)
+```
+
+`--yes` skips that question. Outside a terminal killport can't ask, so a range without `--yes` kills nothing and exits with code 1. `--yes` doesn't answer the SIGKILL question; use `--force` for that.
+
+Safety labels apply to every port: a protected process is refused and the rest are still killed. One that is refused on one port, such as 80, is not killed through another port in the same command. Add `--process` to kill only matching processes in a range:
+
+```bash
+killport --kill 3000-3999 --process shop-web
+```
 
 ### Protected processes
 
@@ -167,6 +216,15 @@ killport --kill 5432 --force  # docker kill <container>
 
 If `docker ps` names no container for a Docker port (the `docker` command is missing, the daemon is stopped, or the current Docker context points at another engine), killport refuses to kill it, even with `--allow-protected` or `--force`. Stop the container with `docker stop` yourself.
 
+### CPU and RAM
+
+- **CPU** is the process's recent average from `ps`, as a percentage of one core, so a process busy on several cores can pass 100%.
+- **RAM** is the process's memory footprint, the figure Activity Monitor shows. It includes compressed memory, so it is often higher than the size `ps` shows.
+
+Both belong to the process, not the port: a process listening on two ports shows the same figures on both rows, so don't add rows up (the section headings count it once). Child processes, such as a server's workers, aren't included.
+
+`-` means the figure isn't known. For RAM that is usually a process of another user; `sudo killport` shows it. Rows for a Docker container also show `-`, because the process there is Docker's port forwarder, not the container: use `docker stats` for those.
+
 ### JSON output
 
 ```bash
@@ -185,7 +243,9 @@ killport --json
     "state": "LISTEN",
     "command": "next-server (v16.4.2)",
     "cwd": "/Users/dev/Developer/shop-web",
-    "container": null
+    "container": null,
+    "cpuPercent": 11.7,
+    "memoryBytes": 217055232
   },
   {
     "protocol": "TCP",
@@ -197,14 +257,18 @@ killport --json
     "state": "LISTEN",
     "command": "/Applications/Docker.app/Contents/MacOS/com.docker.backend services",
     "cwd": "/Users/dev/Library/Containers/com.docker.docker/Data",
-    "container": "web-postgres-1"
+    "container": "web-postgres-1",
+    "cpuPercent": 3.8,
+    "memoryBytes": 163577856
   }
 ]
 ```
 
 `process` is the program's file name, `command` is the full command line, and `cwd` is the folder the process runs in, as a full path. Either one is `-` when killport can't read it: the process belongs to another user (try `sudo`) or exited during the scan. The first seven keys are the same as in v1.0.0, except that `process` now holds the full program name instead of `lsof`'s 9-character cut.
 
-`container` is the name of the Docker container that publishes the port, or `null` when the port isn't Docker's or no container was found. `pid` and `process` stay those of the listening process, Docker's port forwarder.
+`container` is the name of the Docker container that publishes the port, or `null` when the port isn't Docker's or no container was found. `pid`, `process`, `cpuPercent` and `memoryBytes` stay those of the listening process, Docker's port forwarder.
+
+`cpuPercent` and `memoryBytes` are numbers, or `null` when killport can't read them. See [CPU and RAM](#cpu-and-ram) for what they count.
 
 `--port` and `--process` filter the JSON too. `--json` can't be combined with `--kill`.
 
@@ -218,8 +282,9 @@ killport [options]
 |--------|-------|----------|-------------|
 | `--port` | `-p` | `<1-65535>` | Show only this port |
 | `--process` | | `<text>` | Show only processes whose name, full command line, folder or Docker container name contains the text, ignoring case. Alias: `--proc` |
-| `--kill` | `-k` | `<1-65535>` | Kill the process listening on this port, or stop the Docker container that publishes it, without the menu |
+| `--kill` | `-k` | `<port or range>...` | Kill the process listening on each port, or stop the Docker container that publishes it, without the menu. Takes several ports and ranges such as `3000-3010` |
 | `--force` | `-f` | | Send SIGKILL instead of SIGTERM (`docker kill` instead of `docker stop`). Needs `--kill` |
+| `--yes` | `-y` | | Kill a range without asking first. Needs `--kill` |
 | `--allow-protected` | | | Allow `--kill` on a protected process |
 | `--json` | | | Print the port list as JSON |
 | `--help` | `-h` | | Show help |
@@ -230,7 +295,7 @@ killport [options]
 | Code | Meaning |
 |------|---------|
 | `0` | Success |
-| `1` | No process on the `--kill` port, killport refused it (protected, or a Docker port with no container), the kill or `docker stop` failed, the scan failed, or the OS isn't supported |
+| `1` | For any `--kill` port: no process on it, killport refused it (protected, or a Docker port with no container), or the kill or `docker stop` failed. Also when a range wasn't confirmed, the scan failed, or the OS isn't supported |
 | `2` | Invalid flags or values |
 
 ### Safety labels
@@ -274,12 +339,14 @@ docker ps --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Ports}}'
 
 and matches each Docker port to the container that publishes it, by port number and address (`*`, `::` and `0.0.0.0` all count as every address). A port it can't match to exactly one container gets no container, so a process that only looks like Docker can't make killport stop one.
 
-Then it reads the full command line, working directory and program of the processes it found. It runs these two at the same time, each once for all the PIDs:
+Then it reads the CPU use, full command line, working directory and program of the processes it found. It runs these two at the same time, each once for all the PIDs:
 
 ```
-ps -ww -o pid= -o command= -p <pid,pid,...>
+ps -ww -o pid= -o %cpu= -o command= -p <pid,pid,...>
 lsof -a -d cwd,txt -Fpfn -p <pid,pid,...>
 ```
+
+Memory comes from macOS itself, with one `proc_pid_rusage` call per process.
 
 The program's file name (the first `txt` file `lsof` lists) replaces the 9-character name from the scan, but only when it starts with that name. It is the program the process runs, not a title the process gave itself, so a `node` server that renames itself still shows as `node` and keeps its `dev` label.
 
@@ -303,7 +370,8 @@ killport is a local, read-then-act tool.
 | Action | What runs | Scope |
 |--------|-----------|-------|
 | Scan ports | `lsof` with fixed arguments, without a shell | Read-only |
-| Read command lines and folders | `ps` and `lsof` with fixed arguments and the scanned PIDs, without a shell | Read-only |
+| Read command lines, folders and CPU use | `ps` and `lsof` with fixed arguments and the scanned PIDs, without a shell | Read-only |
+| Read memory use | the `proc_pid_rusage` system call | Read-only |
 | Find containers | `docker ps` with fixed arguments, without a shell, only when Docker owns a listening port | Read-only |
 | Kill a process | the `kill` system call with SIGTERM or SIGKILL | Only after confirmation in the menu, or when you pass `--kill` |
 | Stop a container | `docker stop <id>` (or `docker kill <id>` with `--force`), without a shell | Only after confirmation in the menu, or when you pass `--kill` |
@@ -348,7 +416,7 @@ That's Docker forwarding a port to a container. With the `docker` command instal
 
 ### Several processes are just `node`
 
-Many dev servers run as plain `node` or `python3`. The folder under each row shows which project a process belongs to, and `killport --json` has the full command line in `command`: a `node` on port 3000 may turn out to be `next-server (v16.4.2)`. `--process` searches both, so `killport --process next` finds it.
+Many dev servers run as plain `node` or `python3`. The folder on each row shows which project a process belongs to, and `killport --json` has the full command line in `command`: a `node` on port 3000 may turn out to be `next-server (v16.4.2)`. `--process` searches both, so `killport --process next` finds it.
 
 A name is cut to `lsof`'s 9 characters only when killport can't read the program, for example another user's process without `sudo`.
 
@@ -366,6 +434,12 @@ Free port 3000 in a script, whatever is on it:
 
 ```bash
 killport --kill 3000 --force 2>/dev/null || true
+```
+
+Free a range of dev ports in a script:
+
+```bash
+killport --kill 3000-3010 --yes
 ```
 
 List the Node.js processes that hold ports:
@@ -387,6 +461,12 @@ Which project is using port 3000?
 
 ```bash
 killport --json --port 3000 | jq -r '.[].cwd'
+```
+
+Which processes holding ports use the most memory?
+
+```bash
+killport --json | jq -r 'unique_by(.pid) | sort_by(-(.memoryBytes // 0))[] | "\((.memoryBytes // 0) / 1048576 | floor) MB  \(.process) :\(.port)"'
 ```
 
 Count listening ports:
@@ -413,8 +493,8 @@ Some integration tests start their own short-lived TCP listener and kill it, to 
 Push a version tag that matches `version` in `Cargo.toml`. The release workflow, generated by [dist](https://github.com/axodotdev/cargo-dist), builds the Apple Silicon binary and the install script and attaches them to a GitHub release:
 
 ```bash
-git tag v2.0.0
-git push origin v2.0.0
+git tag v2.0.1
+git push origin v2.0.1
 ```
 
 ## License

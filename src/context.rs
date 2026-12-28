@@ -1,29 +1,40 @@
-//! The full name, command line and working directory of each listening process. `lsof`
+//! The full name, command line, working directory, CPU use and memory of each listening
+//! process. `lsof`
 //! cuts process names to 9 characters (`Code\x20H` for `Code Helper (Plugin)`), and many
 //! dev servers run as plain `node` or `python3`, so the command line and folder are what
 //! tell them apart.
 //!
-//! It asks `ps` and `lsof` once each for every PID. Anything that can't be read
+//! It asks `ps` and `lsof` once each for every PID, and macOS for each one's memory. Anything that can't be read
 //! (another user's process, one that has exited, a tool that fails or times out) stays
-//! `-`, and is never an error.
+//! unknown (`-`, or `None` for a number), and is never an error.
 
 use std::collections::HashMap;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
+use libproc::pid_rusage::{RUsageInfoV0, pidrusage};
+
 use crate::command::run_command;
-use crate::ports::PortEntry;
+use crate::ports::{CpuPercent, PortEntry};
 
 /// How long `ps` or `lsof` may take. The command line and folder are extras: if they are
 /// slow, the ports are shown without them.
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// What `ps` and `lsof` found, by PID.
+/// What was found out about each process, by PID.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Context {
-    commands: HashMap<u32, String>,
+    processes: HashMap<u32, Process>,
     files: Files,
+    memory: HashMap<u32, u64>,
+}
+
+/// The CPU use and command line of one process, from `ps`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Process {
+    pub cpu_percent: Option<CpuPercent>,
+    pub command: Option<String>,
 }
 
 /// The working directory and executable of each process, from `lsof -d cwd,txt`.
@@ -33,7 +44,7 @@ pub struct Files {
     pub executables: HashMap<u32, String>,
 }
 
-/// Fills in `command` and `cwd` for every entry it can, and replaces the cut `process`
+/// Fills in `command`, `cwd`, `cpu_percent` and `memory_bytes` for every entry it can, and replaces the cut `process`
 /// name with the executable's full file name. The rest keep what they had.
 pub fn add_context(entries: &mut [PortEntry]) {
     if entries.is_empty() {
@@ -44,13 +55,17 @@ pub fn add_context(entries: &mut [PortEntry]) {
     pids.dedup();
 
     let context = match std::env::consts::OS {
-        "macos" => read_with_ps_and_lsof(&pids),
+        "macos" => read_context(&pids),
         _ => Context::default(),
     };
     for entry in entries {
-        if let Some(command) = context.commands.get(&entry.pid) {
-            entry.command.clone_from(command);
+        if let Some(process) = context.processes.get(&entry.pid) {
+            entry.cpu_percent = process.cpu_percent;
+            if let Some(command) = &process.command {
+                entry.command.clone_from(command);
+            }
         }
+        entry.memory_bytes = context.memory.get(&entry.pid).copied();
         if let Some(cwd) = context.files.cwds.get(&entry.pid) {
             entry.cwd.clone_from(cwd);
         }
@@ -65,6 +80,16 @@ pub fn add_context(entries: &mut [PortEntry]) {
     }
 }
 
+/// The process's memory footprint, the figure Activity Monitor shows. `ps` has only the
+/// resident size, which leaves out compressed memory and can be several times too low.
+/// `None` for a process that has exited, or belongs to another user without `sudo`.
+fn memory_bytes(pid: u32) -> Option<u64> {
+    let pid = i32::try_from(pid).ok()?;
+    pidrusage::<RUsageInfoV0>(pid)
+        .ok()
+        .map(|usage| usage.ri_phys_footprint)
+}
+
 /// The file name of `executable` when it starts with `short`, the name lsof showed. The
 /// executable is the program the process runs, not a title it chose for itself, so a
 /// `node` server that renames itself stays `node`. A name that doesn't start with
@@ -74,8 +99,9 @@ pub fn full_name(executable: &str, short: &str) -> Option<String> {
     (!name.is_empty() && !short.is_empty() && name.starts_with(short)).then(|| name.to_owned())
 }
 
-/// Runs `ps` and `lsof` at the same time, once each for all `pids`.
-fn read_with_ps_and_lsof(pids: &[u32]) -> Context {
+/// Runs `ps` and `lsof` at the same time, once each for all `pids`, and reads each
+/// process's memory.
+fn read_context(pids: &[u32]) -> Context {
     let list = pids
         .iter()
         .map(u32::to_string)
@@ -83,11 +109,13 @@ fn read_with_ps_and_lsof(pids: &[u32]) -> Context {
         .join(",");
 
     thread::scope(|scope| {
-        let commands = scope.spawn(|| {
+        let processes = scope.spawn(|| {
             let mut ps = Command::new("ps");
             // -ww: never cut lines to the terminal width. A UTF-8 locale keeps non-ASCII
             // arguments readable; ps still writes control characters as octal escapes.
-            ps.args(["-ww", "-o", "pid=", "-o", "command=", "-p", &list])
+            // The locale also makes %cpu use a decimal point.
+            ps.args(["-ww", "-o", "pid=", "-o", "%cpu=", "-o", "command="])
+                .args(["-p", &list])
                 .env("LC_ALL", "en_US.UTF-8");
             stdout_of(ps)
                 .map(|output| parse_ps_output(&output))
@@ -103,8 +131,13 @@ fn read_with_ps_and_lsof(pids: &[u32]) -> Context {
                 .unwrap_or_default()
         });
         Context {
-            commands: commands.join().unwrap_or_default(),
+            processes: processes.join().unwrap_or_default(),
             files: files.join().unwrap_or_default(),
+            // Once per process, so its rows all show the same figure.
+            memory: pids
+                .iter()
+                .filter_map(|&pid| Some((pid, memory_bytes(pid)?)))
+                .collect(),
         }
     })
 }
@@ -118,23 +151,27 @@ fn stdout_of(command: Command) -> Option<String> {
         .map(|output| output.stdout)
 }
 
-/// Parses `ps -o pid= -o command=` output: a PID, a space and the command line on each
-/// line. `ps` writes control characters in arguments as octal escapes such as `\012`, so
+/// Parses `ps -o pid= -o %cpu= -o command=` output: a PID, the CPU use and the command
+/// line on each line, separated by spaces. `ps` writes control characters in arguments as octal escapes such as `\012`, so
 /// an argument can't start a line of its own and pass for another PID.
-pub fn parse_ps_output(output: &str) -> HashMap<u32, String> {
-    let mut commands = HashMap::new();
+pub fn parse_ps_output(output: &str) -> HashMap<u32, Process> {
+    let mut processes = HashMap::new();
     for line in output.lines() {
-        let Some((pid, command)) = line.trim_start().split_once(' ') else {
+        let Some((pid, rest)) = line.trim().split_once(' ') else {
             continue;
         };
-        let (Ok(pid), command) = (pid.parse(), command.trim()) else {
+        let Ok(pid) = pid.parse() else {
             continue;
         };
-        if !command.is_empty() {
-            commands.entry(pid).or_insert_with(|| command.to_owned());
-        }
+        let rest = rest.trim_start();
+        let (cpu, command) = rest.split_once(' ').unwrap_or((rest, ""));
+        let command = command.trim();
+        processes.entry(pid).or_insert_with(|| Process {
+            cpu_percent: CpuPercent::parse(cpu),
+            command: (!command.is_empty()).then(|| command.to_owned()),
+        });
     }
-    commands
+    processes
 }
 
 /// Parses `lsof -a -d cwd,txt -Fpfn` output: a `p<PID>` line starts each process, an
@@ -216,47 +253,74 @@ fn hex_value(digit: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    fn process(cpu: &str, command: Option<&str>) -> Process {
+        Process {
+            cpu_percent: CpuPercent::parse(cpu),
+            command: command.map(str::to_owned),
+        }
+    }
+
     #[test]
     fn parses_ps_output_by_pid() {
         // Captured on macOS: right-aligned PIDs, and a trailing space after a title the
         // process set itself.
         let output =
-            "  646 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
-91416 next-server (v16.4.2)
- 3975 /Applications/My App.app/Contents/MacOS/My App --port 3000
+            "  646   0.0 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+91416 312.4 next-server (v16.4.2)
+ 3975  11.7 /Applications/My App.app/Contents/MacOS/My App --port 3000
 ";
 
-        let commands = parse_ps_output(output);
-
-        assert_eq!(commands.len(), 3);
         assert_eq!(
-            commands[&646],
-            "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter"
-        );
-        assert_eq!(commands[&91416], "next-server (v16.4.2)");
-        assert_eq!(
-            commands[&3975],
-            "/Applications/My App.app/Contents/MacOS/My App --port 3000"
+            parse_ps_output(output),
+            HashMap::from([
+                (
+                    646,
+                    process(
+                        "0.0",
+                        Some(
+                            "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter"
+                        )
+                    )
+                ),
+                (91416, process("312.4", Some("next-server (v16.4.2)"))),
+                (
+                    3975,
+                    process(
+                        "11.7",
+                        Some("/Applications/My App.app/Contents/MacOS/My App --port 3000")
+                    )
+                ),
+            ])
         );
     }
 
     #[test]
-    fn ps_lines_without_a_pid_or_command_are_skipped() {
-        let output = "garbage line\n  42\n  43 \n\nps: process id too large: 999999\n 44 ok\n";
+    fn ps_lines_without_a_pid_are_skipped() {
+        let output = "garbage line\n  42\n  43 \n\nps: process id too large: 999999\n 44   0.1 ok\n\
+                      45   0.2 \n 46     - no-cpu\n";
         assert_eq!(
             parse_ps_output(output),
-            HashMap::from([(44, "ok".to_owned())])
+            HashMap::from([
+                (44, process("0.1", Some("ok"))),
+                // Each value is kept when the other is missing.
+                (45, process("0.2", None)),
+                (46, process("-", Some("no-cpu"))),
+            ])
         );
+        assert_eq!(process("-", None).cpu_percent, None);
         assert!(parse_ps_output("").is_empty());
     }
 
     #[test]
     fn ps_octal_escapes_are_kept_as_text() {
         // A process whose argument holds a newline and a fake ps line, as ps prints it.
-        let output = "68367 python3 -c pass a\\012  1 fake-cmd\n";
+        let output = "68367   0.0 python3 -c pass a\\012  1 fake-cmd\n";
         assert_eq!(
             parse_ps_output(output),
-            HashMap::from([(68367, "python3 -c pass a\\012  1 fake-cmd".to_owned())])
+            HashMap::from([(
+                68367,
+                process("0.0", Some("python3 -c pass a\\012  1 fake-cmd"))
+            )])
         );
     }
 
@@ -353,6 +417,8 @@ mod tests {
             command: UNKNOWN.to_owned(),
             cwd: UNKNOWN.to_owned(),
             container: None,
+            cpu_percent: None,
+            memory_bytes: None,
         }];
         add_context(&mut entries);
 
@@ -368,5 +434,16 @@ mod tests {
             .expect("current directory");
         assert_eq!(entries[0].cwd, cwd.to_string_lossy());
         assert_eq!(entries[0].process, name);
+        assert!(entries[0].cpu_percent.is_some());
+        // A running test binary uses more than 100 KB and less than 10 GB.
+        let memory = entries[0].memory_bytes.expect("own memory is readable");
+        assert!((100_000..10_000_000_000).contains(&memory), "{memory}");
+    }
+
+    #[test]
+    fn memory_of_a_process_that_cannot_be_read_is_unknown() {
+        // Above the highest PID macOS gives out, and above what fits a PID at all.
+        assert_eq!(memory_bytes(999_999), None);
+        assert_eq!(memory_bytes(u32::MAX), None);
     }
 }

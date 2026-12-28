@@ -1,4 +1,4 @@
-//! killport: see every process listening on a TCP port, and kill one.
+//! killport: see every process listening on a TCP port, and kill the ones you choose.
 //!
 //! `main.rs` parses arguments with [`cli::parse`] and passes them to [`run`].
 
@@ -40,7 +40,7 @@ pub fn run(cli: &Cli) -> ExitCode {
             spinner.finish_and_clear();
         }
 
-        let ports = match scanned {
+        let mut ports = match scanned {
             Ok(ports) => ports,
             Err(err) if cli.json => {
                 anstream::eprintln!("{err:#}");
@@ -52,13 +52,15 @@ pub fn run(cli: &Cli) -> ExitCode {
             }
         };
 
-        if let Some(port) = cli.kill {
-            return kill::direct_kill(&ports, port, cli.force, cli.allow_protected, &theme);
+        if !cli.kill.is_empty() {
+            return kill::direct_kill(&ports, cli, &theme);
         }
 
         let output = if cli.json {
             display::render_json(&ports)
         } else {
+            // The menu below picks from the same list, so its row numbers match the table.
+            display::sort_by_section(&mut ports);
             let mut text = display::render_banner(&theme);
             text.push_str(&display::render_ports(
                 &ports,
