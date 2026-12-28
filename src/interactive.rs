@@ -1,10 +1,10 @@
 //! The interactive menu shown after the table when stdin is a terminal.
 
 use inquire::validator::Validation;
-use inquire::{Confirm, Select, Text};
+use inquire::{Select, Text};
 
 use crate::display::{Theme, in_folder, paint, paint_prompt, printable};
-use crate::kill::{self, Action};
+use crate::kill::{self, Action, KillTarget, confirm};
 use crate::ports::PortEntry;
 use crate::safety::{self, Level};
 
@@ -73,7 +73,7 @@ fn kill_from_menu(ports: &[PortEntry], theme: &Theme) {
     let action = match kill::action_for(target, true) {
         Ok(action) => action,
         Err(refusal) => {
-            kill::print_refusal(&refusal, target.port, theme);
+            kill::print_refusal(&refusal, KillTarget::Port(target.port), theme);
             return;
         }
     };
@@ -116,14 +116,6 @@ fn second_question_reason(action: &Action) -> Option<String> {
     };
     let label = safety::classify(target.port, &target.process);
     (label.level() != Level::Normal).then(|| label.reason(&target.process))
-}
-
-/// A yes/no question defaulting to no. Esc, Ctrl-C or a failed prompt count as no.
-fn confirm(question: &str) -> bool {
-    Confirm::new(question)
-        .with_default(false)
-        .prompt()
-        .unwrap_or(false)
 }
 
 /// Turns the typed row number (1 to `count`) into an index into the port list, or the

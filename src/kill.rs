@@ -1,16 +1,19 @@
-//! Killing the process on a port: `--kill`, `--force` and `--allow-protected`.
+//! Killing the processes on ports: `--kill`, `--force`, `--yes` and `--allow-protected`.
 //!
 //! [`action_for`] decides what killing an entry means; [`perform`] carries it out. A
 //! port owned by Docker's port forwarder stops its container and never signals Docker.
 
+use std::fmt;
 use std::io::IsTerminal;
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 
+use crate::cli::Cli;
 use crate::display::{Theme, in_folder, paint, paint_prompt, printable, start_spinner};
 use crate::docker::{self, Container};
 use crate::ports::PortEntry;
@@ -24,6 +27,48 @@ const EXIT_POLL: Duration = Duration::from_millis(100);
 /// Folders in messages are shown whole, however long.
 const FULL_FOLDER: usize = usize::MAX;
 
+/// One value given to `--kill`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillTarget {
+    Port(u16),
+    /// Every port from the first to the last, both included.
+    Range(u16, u16),
+}
+
+impl FromStr for KillTarget {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let port = |text: &str| {
+            text.parse::<u16>()
+                .ok()
+                .filter(|&port| port > 0)
+                .ok_or_else(|| {
+                    "expected a port from 1 to 65535, or a range such as 3000-3010".to_owned()
+                })
+        };
+        let Some((first, last)) = text.split_once('-') else {
+            return port(text).map(Self::Port);
+        };
+        let (first, last) = (port(first)?, port(last)?);
+        if first > last {
+            return Err(format!(
+                "a range goes from low to high: did you mean {last}-{first}?"
+            ));
+        }
+        Ok(Self::Range(first, last))
+    }
+}
+
+impl fmt::Display for KillTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Port(port) => write!(f, ":{port}"),
+            Self::Range(first, last) => write!(f, ":{first}-{last}"),
+        }
+    }
+}
+
 /// Why killport will not act on a port.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal<'a> {
@@ -31,13 +76,18 @@ pub enum Refusal<'a> {
     NotFound,
     /// The process is protected and `--allow-protected` was not given.
     Protected { target: &'a PortEntry, label: Label },
+    /// The process was refused as protected on another of the given ports.
+    ProtectedOnOtherPort {
+        target: &'a PortEntry,
+        protected_port: u16,
+    },
     /// Docker's port forwarder owns the port, but `docker ps` named no container for it.
     /// The only process left to kill is Docker itself, so nothing allows this.
     NoContainer { target: &'a PortEntry },
 }
 
 /// What killing an entry means.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action<'a> {
     /// Signal the process.
     Signal(&'a PortEntry),
@@ -46,6 +96,97 @@ pub enum Action<'a> {
         target: &'a PortEntry,
         container: &'a Container,
     },
+}
+
+impl<'a> Action<'a> {
+    fn target(&self) -> &'a PortEntry {
+        match self {
+            Self::Signal(target) | Self::StopContainer { target, .. } => target,
+        }
+    }
+
+    /// Whether both actions stop the same process or the same container, which happens
+    /// when it listens on several of the given ports.
+    fn stops_the_same(&self, other: &Action<'_>) -> bool {
+        match (self, other) {
+            (Self::Signal(a), Action::Signal(b)) => a.pid == b.pid,
+            (
+                Self::StopContainer { container: a, .. },
+                Action::StopContainer { container: b, .. },
+            ) => a.id == b.id,
+            _ => false,
+        }
+    }
+}
+
+/// What `--kill` will do, decided for every port before anything is killed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Plan<'a> {
+    pub actions: Vec<Action<'a>>,
+    pub refusals: Vec<(KillTarget, Refusal<'a>)>,
+}
+
+/// Decides what to do for everything in `targets`, each process on a port once.
+///
+/// A port given by itself means the first process listed on it, and is refused when it is
+/// free. A range means every process on its ports; free ports in it are ignored, unless
+/// the whole range is free. A process refused on a protected port is refused on its other
+/// ports too, so it can't be killed through one of those.
+pub fn plan<'a>(ports: &'a [PortEntry], targets: &[KillTarget], allow_protected: bool) -> Plan<'a> {
+    let mut plan = Plan::default();
+    let mut seen: Vec<(u16, u32)> = Vec::new();
+    for &requested in targets {
+        let wanted: Vec<&PortEntry> = match requested {
+            KillTarget::Port(port) => ports
+                .iter()
+                .find(|entry| entry.port == port)
+                .into_iter()
+                .collect(),
+            KillTarget::Range(first, last) => ports
+                .iter()
+                .filter(|entry| (first..=last).contains(&entry.port))
+                .collect(),
+        };
+        if wanted.is_empty() {
+            plan.refusals.push((requested, Refusal::NotFound));
+        }
+        for target in wanted {
+            if seen.contains(&(target.port, target.pid)) {
+                continue;
+            }
+            seen.push((target.port, target.pid));
+            match action_for(target, allow_protected) {
+                Ok(action) => plan.actions.push(action),
+                Err(refusal) => plan.refusals.push((KillTarget::Port(target.port), refusal)),
+            }
+        }
+    }
+
+    let protected: Vec<&PortEntry> = plan
+        .refusals
+        .iter()
+        .filter_map(|(_, refusal)| match refusal {
+            Refusal::Protected { target, .. } => Some(*target),
+            _ => None,
+        })
+        .collect();
+    plan.actions.retain(|action| {
+        let Action::Signal(target) = *action else {
+            return true;
+        };
+        let Some(other) = protected.iter().find(|other| other.pid == target.pid) else {
+            return true;
+        };
+        plan.refusals.push((
+            KillTarget::Port(target.port),
+            Refusal::ProtectedOnOtherPort {
+                target,
+                protected_port: other.port,
+            },
+        ));
+        false
+    });
+    plan
 }
 
 /// Picks the entry to kill on `port`, the first one listed (the lowest PID), and decides
@@ -87,38 +228,133 @@ pub fn action_for(target: &PortEntry, allow_protected: bool) -> Result<Action<'_
     Ok(Action::Signal(target))
 }
 
-/// Runs `--kill <port>` against the scanned ports and returns the exit code.
-pub fn direct_kill(
-    ports: &[PortEntry],
-    port: u16,
-    force: bool,
-    allow_protected: bool,
-    theme: &Theme,
-) -> ExitCode {
-    match choose_target(ports, port, allow_protected) {
-        Ok(action) => {
-            let can_prompt = std::io::stdin().is_terminal();
-            if perform(&action, force, can_prompt, theme) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        Err(refusal) => {
-            print_refusal(&refusal, port, theme);
-            ExitCode::FAILURE
-        }
+/// Runs `--kill` against the scanned ports and returns the exit code: success only when
+/// nothing was refused and everything else was stopped.
+///
+/// Because a mistyped range can match far more than was meant, a range lists what it
+/// found and asks once before killing anything, unless `--yes` was given.
+pub fn direct_kill(ports: &[PortEntry], cli: &Cli, theme: &Theme) -> ExitCode {
+    let plan = plan(ports, &cli.kill, cli.allow_protected);
+    for (target, refusal) in &plan.refusals {
+        print_refusal(refusal, *target, theme);
+    }
+    if plan.actions.is_empty() {
+        return ExitCode::FAILURE;
+    }
+
+    let can_prompt = std::io::stdin().is_terminal();
+    let has_range = cli
+        .kill
+        .iter()
+        .any(|target| matches!(target, KillTarget::Range(..)));
+    if has_range && !cli.yes && !confirm_range(&plan.actions, can_prompt, theme) {
+        return ExitCode::FAILURE;
+    }
+
+    // A process may exit while the question is open or while others are being stopped,
+    // and that is as good as killing it. For one named port it stays an error.
+    let exited_is_fine = has_range || plan.actions.len() > 1;
+    let all_stopped = perform_all(&plan.actions, exited_is_fine, cli.force, can_prompt, theme);
+    if all_stopped && plan.refusals.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
-/// Prints why killport won't act on `port`, on stderr.
-pub fn print_refusal(refusal: &Refusal<'_>, port: u16, theme: &Theme) {
+/// Lists what a range matched and asks whether to stop it. When it can't ask, says how
+/// to skip the question and returns false.
+fn confirm_range(actions: &[Action<'_>], can_prompt: bool, theme: &Theme) -> bool {
+    let count = actions.len();
+    anstream::eprintln!("\n  In use:");
+    for action in actions {
+        let target = action.target();
+        let port = paint(theme.port, format!(":{}", target.port));
+        match action {
+            Action::Signal(_) => {
+                let label = safety::classify(target.port, &target.process);
+                anstream::eprintln!(
+                    "    {port} {} (PID {}){} {}",
+                    paint(theme.process, printable(&target.process)),
+                    paint(theme.pid, target.pid),
+                    paint(theme.folder, in_folder(&target.cwd, FULL_FOLDER)),
+                    paint(theme.level(label.level()), label.as_str()),
+                );
+            }
+            Action::StopContainer { container, .. } => anstream::eprintln!(
+                "    {port} container {} {}",
+                paint(theme.process, printable(&container.name)),
+                paint(theme.level(Label::Docker.level()), Label::Docker.as_str()),
+            ),
+        }
+    }
+    anstream::eprintln!();
+
+    if !can_prompt {
+        anstream::eprintln!(
+            "  {} Nothing was killed: a range needs a yes first. Re-run with --yes to skip the \
+             question.\n",
+            paint(theme.danger, "✗"),
+        );
+        return false;
+    }
+    let question = if count == 1 {
+        "Stop it?".to_owned()
+    } else {
+        format!("Stop all {count}?")
+    };
+    let confirmed = confirm(&question);
+    if !confirmed {
+        anstream::println!("\n  {}\n", paint(theme.muted, "Cancelled."));
+    }
+    confirmed
+}
+
+/// Carries out each action in turn and returns whether all of them succeeded. A process
+/// or container on several ports is stopped once and reported for each port. With
+/// `exited_is_fine`, a process that is already gone counts as stopped.
+fn perform_all(
+    actions: &[Action<'_>],
+    exited_is_fine: bool,
+    force: bool,
+    can_prompt: bool,
+    theme: &Theme,
+) -> bool {
+    let mut done: Vec<(Action<'_>, bool)> = Vec::new();
+    for action in actions {
+        let earlier = done.iter().find(|(other, _)| action.stops_the_same(other));
+        let stopped = match (earlier, action) {
+            (Some(&(_, stopped)), _) => {
+                if stopped {
+                    print_success(action, force, theme);
+                } else {
+                    print_still_in_use(action, theme);
+                }
+                stopped
+            }
+            (None, Action::Signal(target)) if exited_is_fine && !is_running(target.pid) => {
+                print_already_exited(target, theme);
+                true
+            }
+            (None, _) => perform(action, force, can_prompt, theme),
+        };
+        done.push((*action, stopped));
+    }
+    done.iter().all(|&(_, stopped)| stopped)
+}
+
+/// Prints why killport won't act on `requested`, on stderr.
+pub fn print_refusal(refusal: &Refusal<'_>, requested: KillTarget, theme: &Theme) {
     match refusal {
         Refusal::NotFound => {
+            let ports = match requested {
+                KillTarget::Port(_) => "port",
+                KillTarget::Range(..) => "ports",
+            };
             anstream::eprintln!(
-                "\n  {} No process found listening on port {}\n",
+                "\n  {} No process found listening on {ports} {}\n",
                 paint(theme.danger, "✗"),
-                paint(theme.port, format!(":{port}")),
+                paint(theme.port, requested),
             );
         }
         Refusal::Protected { target, label } => {
@@ -137,6 +373,29 @@ pub fn print_refusal(refusal: &Refusal<'_>, port: u16, theme: &Theme) {
                 paint(
                     theme.muted,
                     format!("{reason} Re-run with --allow-protected if you are sure.")
+                ),
+            );
+        }
+        Refusal::ProtectedOnOtherPort {
+            target,
+            protected_port,
+        } => {
+            anstream::eprintln!(
+                "\n  {} Refusing to kill {} (PID {}){} on {}",
+                paint(theme.danger, "✗"),
+                paint(theme.process, printable(&target.process)),
+                paint(theme.pid, target.pid),
+                paint(theme.folder, in_folder(&target.cwd, FULL_FOLDER)),
+                paint(theme.port, format!(":{}", target.port)),
+            );
+            anstream::eprintln!(
+                "    {}\n",
+                paint(
+                    theme.muted,
+                    format!(
+                        "It also holds protected port :{protected_port}. \
+                         Re-run with --allow-protected if you are sure."
+                    )
                 ),
             );
         }
@@ -175,23 +434,14 @@ pub fn perform(action: &Action<'_>, force: bool, can_prompt: bool, theme: &Theme
 /// waits for the container to exit before it answers.
 fn stop_container(target: &PortEntry, container: &Container, force: bool, theme: &Theme) -> bool {
     let name = printable(&container.name);
-    let (verb, done) = if force {
-        ("kill", "Killed")
-    } else {
-        ("stop", "Stopped")
-    };
+    let verb = if force { "kill" } else { "stop" };
     let spinner = start_spinner(format!("Running docker {verb} {name}..."));
     let result = docker::stop(container, force);
     spinner.finish_and_clear();
 
     match result {
         Ok(()) => {
-            anstream::println!(
-                "\n  {} {done} container {} on port {}\n",
-                paint(theme.accent, "✓"),
-                paint(theme.process, &name),
-                paint(theme.port, format!(":{}", target.port)),
-            );
+            print_container_success(target, container, force, theme);
             true
         }
         Err(reason) => {
@@ -274,6 +524,49 @@ fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
     }
 }
 
+/// Reports that `action` succeeded.
+fn print_success(action: &Action<'_>, force: bool, theme: &Theme) {
+    match action {
+        Action::Signal(target) => print_kill_success(target, theme),
+        Action::StopContainer { target, container } => {
+            print_container_success(target, container, force, theme);
+        }
+    }
+}
+
+fn print_container_success(target: &PortEntry, container: &Container, force: bool, theme: &Theme) {
+    anstream::println!(
+        "\n  {} {} container {} on port {}\n",
+        paint(theme.accent, "✓"),
+        if force { "Killed" } else { "Stopped" },
+        paint(theme.process, printable(&container.name)),
+        paint(theme.port, format!(":{}", target.port)),
+    );
+}
+
+/// Reports a port whose process or container could not be stopped on an earlier port.
+fn print_still_in_use(action: &Action<'_>, theme: &Theme) {
+    let owner = match action {
+        Action::Signal(_) => "process",
+        Action::StopContainer { .. } => "container",
+    };
+    anstream::eprintln!(
+        "\n  {} Port {} is still in use by the same {owner}\n",
+        paint(theme.danger, "✗"),
+        paint(theme.port, format!(":{}", action.target().port)),
+    );
+}
+
+fn print_already_exited(target: &PortEntry, theme: &Theme) {
+    anstream::println!(
+        "\n  {} {} (PID {}) on port {} has already exited\n",
+        paint(theme.accent, "✓"),
+        paint(theme.process, printable(&target.process)),
+        paint(theme.pid, target.pid),
+        paint(theme.port, format!(":{}", target.port)),
+    );
+}
+
 fn print_kill_success(target: &PortEntry, theme: &Theme) {
     anstream::println!(
         "\n  {} Killed {} (PID {}){} on port {}\n",
@@ -291,8 +584,12 @@ fn confirm_force_kill(theme: &Theme) -> bool {
         "{}  Process didn't exit. Force kill (SIGKILL)?",
         paint_prompt(theme.warn, "⚠")
     );
-    // Esc, Ctrl-C or a failed prompt count as no: the process is left running.
-    inquire::Confirm::new(&message)
+    confirm(&message)
+}
+
+/// A yes/no question defaulting to no. Esc, Ctrl-C or a failed prompt count as no.
+pub fn confirm(question: &str) -> bool {
+    inquire::Confirm::new(question)
         .with_default(false)
         .prompt()
         .unwrap_or(false)
@@ -496,6 +793,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_range_means_every_process_and_a_port_the_first_one() {
+        let ports = vec![
+            entry(3000, 10, "node"),
+            entry(3000, 20, "node"),
+            entry(3005, 30, "node"),
+            entry(4000, 40, "node"),
+        ];
+        let port = KillTarget::Port(3000);
+        let range = KillTarget::Range(3000, 3010);
+        let actions = |targets: &[KillTarget]| {
+            let plan = plan(&ports, targets, false);
+            assert_eq!(plan.refusals, []);
+            plan.actions
+        };
+
+        assert_eq!(actions(&[port, port]), [Action::Signal(&ports[0])]);
+        let in_range = [0, 1, 2].map(|index: usize| Action::Signal(&ports[index]));
+        assert_eq!(actions(&[range]), in_range);
+        assert_eq!(actions(&[port, range]), in_range);
+    }
+
+    #[test]
+    fn free_ports_are_refused_by_name_but_ignored_in_a_range() {
+        let ports = vec![entry(3000, 10, "node")];
+
+        let named = plan(
+            &ports,
+            &[KillTarget::Port(3000), KillTarget::Port(3001)],
+            false,
+        );
+        assert_eq!(named.actions, [Action::Signal(&ports[0])]);
+        assert_eq!(
+            named.refusals,
+            [(KillTarget::Port(3001), Refusal::NotFound)]
+        );
+
+        let range = plan(&ports, &[KillTarget::Range(2990, 3010)], false);
+        assert_eq!(range.actions, [Action::Signal(&ports[0])]);
+        assert_eq!(range.refusals, []);
+
+        let empty = KillTarget::Range(4000, 4010);
+        assert_eq!(
+            plan(&ports, &[empty], false).refusals,
+            [(empty, Refusal::NotFound)]
+        );
+    }
+
+    #[test]
+    fn a_range_leaves_out_protected_processes() {
+        let ports = vec![entry(4999, 10, "node"), entry(5000, 916, "ControlCe")];
+        let range = [KillTarget::Range(4990, 5010)];
+
+        let refusing = plan(&ports, &range, false);
+        assert_eq!(refusing.actions, [Action::Signal(&ports[0])]);
+        assert_eq!(
+            refusing.refusals,
+            [(
+                KillTarget::Port(5000),
+                Refusal::Protected {
+                    target: &ports[1],
+                    label: Label::System
+                }
+            )]
+        );
+        assert_eq!(plan(&ports, &range, true).actions.len(), 2);
+    }
+
+    #[test]
+    fn a_protected_process_is_not_killed_through_its_other_port() {
+        let ports = vec![entry(80, 7, "nginx"), entry(8080, 7, "nginx")];
+
+        for targets in [
+            [KillTarget::Port(80), KillTarget::Port(8080)],
+            [KillTarget::Port(8080), KillTarget::Port(80)],
+        ] {
+            let both = plan(&ports, &targets, false);
+            assert_eq!(both.actions, []);
+            assert_eq!(both.refusals.len(), 2);
+            assert_eq!(
+                both.refusals[1],
+                (
+                    KillTarget::Port(8080),
+                    Refusal::ProtectedOnOtherPort {
+                        target: &ports[1],
+                        protected_port: 80
+                    }
+                )
+            );
+        }
+        // As before, port 8080 on its own is not protected.
+        let alone = plan(&ports, &[KillTarget::Port(8080)], false);
+        assert_eq!(alone.actions, [Action::Signal(&ports[1])]);
+    }
+
+    #[test]
+    fn docker_ports_share_docker_but_not_the_container() {
+        let web = docker_entry(8080, "com.docke", Some("web"));
+        let web_too = docker_entry(8443, "com.docke", Some("web"));
+        let mut db = docker_entry(5432, "com.docke", Some("db"));
+        db.container.as_mut().expect("has a container").id = "77aa".to_owned();
+        let action = |entry| action_for(entry, false).expect("has a container");
+
+        assert!(action(&web).stops_the_same(&action(&web_too)));
+        assert!(!action(&web).stops_the_same(&action(&db)));
     }
 
     #[test]

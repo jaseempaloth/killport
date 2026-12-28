@@ -1,4 +1,4 @@
-//! killport: see every process listening on a TCP port, and kill one.
+//! killport: see every process listening on a TCP port, and kill the ones you choose.
 //!
 //! `main.rs` parses arguments with [`cli::parse`] and passes them to [`run`].
 
@@ -52,8 +52,8 @@ pub fn run(cli: &Cli) -> ExitCode {
             }
         };
 
-        if let Some(port) = cli.kill {
-            return kill::direct_kill(&ports, port, cli.force, cli.allow_protected, &theme);
+        if !cli.kill.is_empty() {
+            return kill::direct_kill(&ports, cli, &theme);
         }
 
         let output = if cli.json {

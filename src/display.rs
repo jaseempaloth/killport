@@ -104,7 +104,7 @@ impl Theme {
         if port < 1024 { self.warn } else { self.port }
     }
 
-    fn level(&self, level: Level) -> Style {
+    pub fn level(&self, level: Level) -> Style {
         match level {
             Level::Protected => self.danger,
             Level::Caution => self.warn,

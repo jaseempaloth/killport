@@ -52,6 +52,7 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 - **Safety labels:** each process is marked `dev`, `app`, `db`, `check`, `docker`, `system` or `priv`, so a dev server is easy to tell apart from a database or a system service.
 - **Docker-aware:** a port a container publishes shows the container's name, and killing it stops that container with `docker stop`, not Docker itself.
 - **Interactive menu:** pick a row, confirm, and killport stops it. Anything that isn't a known dev server asks a second time.
+- **Several ports at once:** `--kill 3000 8080` stops both, and `--kill 3000-3010` stops whatever is in that range, after listing it and asking once.
 - **Scriptable:** `--kill <port>` kills without a menu, `--json` prints machine-readable output, and exit codes tell scripts what happened.
 - **Gentle by default:** sends SIGTERM and waits up to 3 seconds for a clean shutdown before suggesting SIGKILL.
 - **Filters:** narrow the list with `--port`, or with `--process`, which also searches the full command line and folder: `--process next` finds a `node` that is really Next.js.
@@ -107,6 +108,10 @@ killport --process shop-web
 # Kill whatever is on port 3000, no menu
 killport --kill 3000
 
+# Kill what is on several ports, or on a range of them
+killport --kill 3000 8080
+killport --kill 3000-3010
+
 # Stop the Docker container that publishes port 5432
 killport --kill 5432
 
@@ -143,6 +148,32 @@ killport --kill 3000 --force
 ```
 
 `--force` sends SIGKILL straight away.
+
+### Several ports and ranges
+
+```bash
+killport --kill 3000 8080 4000-4010
+```
+
+Give `--kill` as many ports and ranges as you like. A range means every process on its ports; a port on its own means the first process listed on it. Free ports inside a range are ignored; a port you name yourself that nothing listens on is an error, and so is a range with nothing in it. The other ports are still killed.
+
+A range can match more than you meant, so killport first lists what it found and asks once:
+
+```
+  In use:
+    :3000 node (PID 42019) in ~/Developer/shop-web dev
+    :3001 node (PID 42044) in ~/Developer/orders-api dev
+
+? Stop all 2? (y/N)
+```
+
+`--yes` skips that question. Outside a terminal killport can't ask, so a range without `--yes` kills nothing and exits with code 1. `--yes` doesn't answer the SIGKILL question; use `--force` for that.
+
+Safety labels apply to every port: a protected process is refused and the rest are still killed. One that is refused on one port, such as 80, is not killed through another port in the same command. Add `--process` to kill only matching processes in a range:
+
+```bash
+killport --kill 3000-3999 --process shop-web
+```
 
 ### Protected processes
 
@@ -218,8 +249,9 @@ killport [options]
 |--------|-------|----------|-------------|
 | `--port` | `-p` | `<1-65535>` | Show only this port |
 | `--process` | | `<text>` | Show only processes whose name, full command line, folder or Docker container name contains the text, ignoring case. Alias: `--proc` |
-| `--kill` | `-k` | `<1-65535>` | Kill the process listening on this port, or stop the Docker container that publishes it, without the menu |
+| `--kill` | `-k` | `<port or range>...` | Kill the process listening on each port, or stop the Docker container that publishes it, without the menu. Takes several ports and ranges such as `3000-3010` |
 | `--force` | `-f` | | Send SIGKILL instead of SIGTERM (`docker kill` instead of `docker stop`). Needs `--kill` |
+| `--yes` | `-y` | | Kill a range without asking first. Needs `--kill` |
 | `--allow-protected` | | | Allow `--kill` on a protected process |
 | `--json` | | | Print the port list as JSON |
 | `--help` | `-h` | | Show help |
@@ -230,7 +262,7 @@ killport [options]
 | Code | Meaning |
 |------|---------|
 | `0` | Success |
-| `1` | No process on the `--kill` port, killport refused it (protected, or a Docker port with no container), the kill or `docker stop` failed, the scan failed, or the OS isn't supported |
+| `1` | For any `--kill` port: no process on it, killport refused it (protected, or a Docker port with no container), or the kill or `docker stop` failed. Also when a range wasn't confirmed, the scan failed, or the OS isn't supported |
 | `2` | Invalid flags or values |
 
 ### Safety labels
@@ -366,6 +398,12 @@ Free port 3000 in a script, whatever is on it:
 
 ```bash
 killport --kill 3000 --force 2>/dev/null || true
+```
+
+Free a range of dev ports in a script:
+
+```bash
+killport --kill 3000-3010 --yes
 ```
 
 List the Node.js processes that hold ports:
