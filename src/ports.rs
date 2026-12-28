@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::command;
 use crate::context::decode_lsof_escapes;
@@ -39,6 +39,40 @@ pub struct PortEntry {
     /// The Docker container that publishes the port, when Docker owns it. Filled in by
     /// [`crate::docker::attach_containers`]; `null` in JSON otherwise.
     pub container: Option<Container>,
+    /// Recent CPU use of the whole process, whichever port it is listed under. Filled in
+    /// by [`crate::context::add_context`]; `None` when it can't be read.
+    pub cpu_percent: Option<CpuPercent>,
+    /// Memory use of the whole process, as Activity Monitor shows it. Filled in by
+    /// [`crate::context::add_context`]; `None` when it can't be read.
+    pub memory_bytes: Option<u64>,
+}
+
+/// CPU use as a percentage of one core, so a busy process can pass 100. Kept in tenths,
+/// the precision `ps` prints, and a plain number such as `11.7` in JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuPercent {
+    tenths: u32,
+}
+
+impl CpuPercent {
+    /// Parses `ps`'s `%cpu`, such as `11.7`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let percent: f64 = text.parse().ok()?;
+        // The cast can't truncate: a range check comes first.
+        (0.0..=1_000_000.0).contains(&percent).then(|| Self {
+            tenths: (percent * 10.0).round() as u32,
+        })
+    }
+
+    pub fn as_f64(self) -> f64 {
+        f64::from(self.tenths) / 10.0
+    }
+}
+
+impl Serialize for CpuPercent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.as_f64())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -167,6 +201,8 @@ pub fn parse_lsof_output(output: &str) -> Vec<PortEntry> {
             command: UNKNOWN.to_owned(),
             cwd: UNKNOWN.to_owned(),
             container: None,
+            cpu_percent: None,
+            memory_bytes: None,
         });
     }
 
@@ -244,6 +280,8 @@ mod tests {
             command: UNKNOWN.to_owned(),
             cwd: UNKNOWN.to_owned(),
             container: None,
+            cpu_percent: None,
+            memory_bytes: None,
         }
     }
 
@@ -425,6 +463,8 @@ ruby      30 dev   5u  IPv4 0x3        0t0  TCP 127.0.0.1:4000 (LISTEN)
         let mut entry = entry(Protocol::Tcp6, "::1", 5432, 999, "postgres", "dev");
         entry.command = "postgres -D /usr/local/var/postgres".to_owned();
         entry.cwd = "/usr/local/var/postgres".to_owned();
+        entry.cpu_percent = CpuPercent::parse("11.7");
+        entry.memory_bytes = Some(217_055_232);
         let json = serde_json::to_value(entry).expect("entry serializes");
 
         assert_eq!(
@@ -440,8 +480,26 @@ ruby      30 dev   5u  IPv4 0x3        0t0  TCP 127.0.0.1:4000 (LISTEN)
                 "command": "postgres -D /usr/local/var/postgres",
                 "cwd": "/usr/local/var/postgres",
                 "container": null,
+                "cpuPercent": 11.7,
+                "memoryBytes": 217_055_232,
             })
         );
+    }
+
+    #[test]
+    fn cpu_use_keeps_one_decimal_and_can_pass_100() {
+        for (text, expected) in [
+            ("0.0", 0.0),
+            ("11.7", 11.7),
+            ("99.9", 99.9),
+            ("812.3", 812.3),
+        ] {
+            let cpu = CpuPercent::parse(text).expect("a valid percentage");
+            assert_eq!(serde_json::json!(cpu), serde_json::json!(expected));
+        }
+        for text in ["", "-", "-1.0", "NaN", "inf", "1e300", "11,7"] {
+            assert_eq!(CpuPercent::parse(text), None, "{text:?}");
+        }
     }
 
     #[test]
@@ -455,7 +513,9 @@ ruby      30 dev   5u  IPv4 0x3        0t0  TCP 127.0.0.1:4000 (LISTEN)
 
         // `container` is the name, after the seven keys v1 had and `command` and `cwd`.
         assert!(
-            text.ends_with(r#","cwd":"-","container":"web-postgres-1"}"#),
+            text.ends_with(
+                r#","cwd":"-","container":"web-postgres-1","cpuPercent":null,"memoryBytes":null}"#
+            ),
             "{text}"
         );
     }

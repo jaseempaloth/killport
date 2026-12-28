@@ -21,19 +21,19 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
   ║  ⚓ killport  — port manager for devs  ║
   ╚════════════════════════════════════════╝
 
-┌──────┬──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┐
-│ #    │ PORT     │ PID      │ PROCESS              │ USER         │ ADDRESS            │ PROTO  │ TYPE     │
+┌──────┬────────┬────────┬──────────────────────┬──────────────┬─────────────────┬───────┬────────┬─────────┐
+│ #    │ PORT   │ PID    │ PROCESS              │ USER         │ ADDRESS         │ CPU   │ RAM    │ TYPE    │
 │      │ FOLDER                                                                                             │
-├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
-│ 1    │ :3000    │ 42019    │ node                 │ dev          │ 127.0.0.1          │ TCP    │ dev      │
+├──────┼────────┬────────┬──────────────────────┬──────────────┬─────────────────┬───────┬────────┬─────────┤
+│ 1    │ :3000  │ 42019  │ node                 │ dev          │ 127.0.0.1       │ 11.7% │ 207 MB │ dev     │
 │      │ ~/Developer/shop-web                                                                               │
-├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
-│ 2    │ :5000    │ 604      │ AirPlay Receiver     │ dev          │ 0.0.0.0            │ TCP    │ system   │
-├──────┼──────────┼──────────┼──────────────────────┼──────────────┼────────────────────┼────────┼──────────┤
-│ 3    │ :5432    │ 789      │ postgres             │ postgres     │ 0.0.0.0            │ TCP    │ db       │
+├──────┼────────┬────────┬──────────────────────┬──────────────┬─────────────────┬───────┬────────┬─────────┤
+│ 2    │ :5000  │ 604    │ AirPlay Receiver     │ dev          │ 0.0.0.0         │ 0.0%  │ 17 MB  │ system  │
+├──────┼────────┼────────┼──────────────────────┼──────────────┼─────────────────┼───────┼────────┼─────────┤
+│ 3    │ :5432  │ 789    │ postgres             │ postgres     │ 0.0.0.0         │ 0.1%  │ -      │ db      │
 │      │ -                                                                                                  │
-├──────┼──────────┬──────────┬──────────────────────┬──────────────┬────────────────────┬────────┬──────────┤
-│ 4    │ :8080    │ 12911    │ java                 │ dev          │ 0.0.0.0            │ TCP    │ dev      │
+├──────┼────────┬────────┬──────────────────────┬──────────────┬─────────────────┬───────┬────────┬─────────┤
+│ 4    │ :8080  │ 12911  │ java                 │ dev          │ 0.0.0.0         │ 2.4%  │ 1.4 GB │ dev     │
 │      │ ~/Developer/orders-api                                                                             │
 └──────┴────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
@@ -47,8 +47,9 @@ Every developer hits this: _"What's on port 3000?"_ → search → `lsof -iTCP -
 
 ## Features
 
-- **Every listening TCP port in one table:** port, PID, process, user, address, protocol and a safety label. Process names are the program's full name (`Code Helper (Plugin)`, not `lsof`'s `Code\x20H`). The USER column shows only when some port belongs to another user; otherwise PROCESS gets its room. Narrow terminals get a compact view.
+- **Every listening TCP port in one table:** port, PID, process, user, address, CPU, RAM and a safety label. Process names are the program's full name (`Code Helper (Plugin)`, not `lsof`'s `Code\x20H`). The USER column shows only when some port belongs to another user; otherwise PROCESS gets its room. Narrow terminals get a compact view.
 - **Which project is it?** Under each row is the folder the process runs in, so two `node` servers are easy to tell apart. Rows where it would say nothing have no folder line: system services and app helpers running in `/`, and Docker container rows. `--json` adds the full command line.
+- **CPU and RAM:** see which server is busy or using too much memory before you decide what to stop. RAM is the figure Activity Monitor shows. See [CPU and RAM](#cpu-and-ram).
 - **Safety labels:** each process is marked `dev`, `app`, `db`, `check`, `docker`, `system` or `priv`, so a dev server is easy to tell apart from a database or a system service.
 - **Docker-aware:** a port a container publishes shows the container's name, and killing it stops that container with `docker stop`, not Docker itself.
 - **Interactive menu:** pick a row, confirm, and killport stops it. Anything that isn't a known dev server asks a second time.
@@ -87,6 +88,7 @@ cargo install --path .
 
 - macOS
 - `lsof` and `ps` (built into macOS).
+- To build from source: Apple's command line tools (`xcode-select --install`).
 - Optional: the `docker` command, to name and stop the containers behind Docker ports.
 
 ## Quick start
@@ -167,6 +169,17 @@ killport --kill 5432 --force  # docker kill <container>
 
 If `docker ps` names no container for a Docker port (the `docker` command is missing, the daemon is stopped, or the current Docker context points at another engine), killport refuses to kill it, even with `--allow-protected` or `--force`. Stop the container with `docker stop` yourself.
 
+### CPU and RAM
+
+- **CPU** is the process's recent average from `ps`, as a percentage of one core, so a process busy on several cores can pass 100%.
+- **RAM** is the process's memory footprint, the figure Activity Monitor shows. It includes compressed memory, so it is often higher than the size `ps` shows.
+
+Both belong to the process, not the port: a process listening on two ports shows the same figures on both rows, so don't add rows up. Child processes, such as a server's workers, aren't included.
+
+`-` means the figure isn't known. For RAM that is usually a process of another user; `sudo killport` shows it. Rows for a Docker container also show `-`, because the process there is Docker's port forwarder, not the container: use `docker stats` for those.
+
+Terminals narrower than 70 columns get the compact view, which leaves both out.
+
 ### JSON output
 
 ```bash
@@ -185,7 +198,9 @@ killport --json
     "state": "LISTEN",
     "command": "next-server (v16.4.2)",
     "cwd": "/Users/dev/Developer/shop-web",
-    "container": null
+    "container": null,
+    "cpuPercent": 11.7,
+    "memoryBytes": 217055232
   },
   {
     "protocol": "TCP",
@@ -197,14 +212,18 @@ killport --json
     "state": "LISTEN",
     "command": "/Applications/Docker.app/Contents/MacOS/com.docker.backend services",
     "cwd": "/Users/dev/Library/Containers/com.docker.docker/Data",
-    "container": "web-postgres-1"
+    "container": "web-postgres-1",
+    "cpuPercent": 3.8,
+    "memoryBytes": 163577856
   }
 ]
 ```
 
 `process` is the program's file name, `command` is the full command line, and `cwd` is the folder the process runs in, as a full path. Either one is `-` when killport can't read it: the process belongs to another user (try `sudo`) or exited during the scan. The first seven keys are the same as in v1.0.0, except that `process` now holds the full program name instead of `lsof`'s 9-character cut.
 
-`container` is the name of the Docker container that publishes the port, or `null` when the port isn't Docker's or no container was found. `pid` and `process` stay those of the listening process, Docker's port forwarder.
+`container` is the name of the Docker container that publishes the port, or `null` when the port isn't Docker's or no container was found. `pid`, `process`, `cpuPercent` and `memoryBytes` stay those of the listening process, Docker's port forwarder.
+
+`cpuPercent` and `memoryBytes` are numbers, or `null` when killport can't read them. See [CPU and RAM](#cpu-and-ram) for what they count.
 
 `--port` and `--process` filter the JSON too. `--json` can't be combined with `--kill`.
 
@@ -274,12 +293,14 @@ docker ps --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Ports}}'
 
 and matches each Docker port to the container that publishes it, by port number and address (`*`, `::` and `0.0.0.0` all count as every address). A port it can't match to exactly one container gets no container, so a process that only looks like Docker can't make killport stop one.
 
-Then it reads the full command line, working directory and program of the processes it found. It runs these two at the same time, each once for all the PIDs:
+Then it reads the CPU use, full command line, working directory and program of the processes it found. It runs these two at the same time, each once for all the PIDs:
 
 ```
-ps -ww -o pid= -o command= -p <pid,pid,...>
+ps -ww -o pid= -o %cpu= -o command= -p <pid,pid,...>
 lsof -a -d cwd,txt -Fpfn -p <pid,pid,...>
 ```
+
+Memory comes from macOS itself, with one `proc_pid_rusage` call per process.
 
 The program's file name (the first `txt` file `lsof` lists) replaces the 9-character name from the scan, but only when it starts with that name. It is the program the process runs, not a title the process gave itself, so a `node` server that renames itself still shows as `node` and keeps its `dev` label.
 
@@ -303,7 +324,8 @@ killport is a local, read-then-act tool.
 | Action | What runs | Scope |
 |--------|-----------|-------|
 | Scan ports | `lsof` with fixed arguments, without a shell | Read-only |
-| Read command lines and folders | `ps` and `lsof` with fixed arguments and the scanned PIDs, without a shell | Read-only |
+| Read command lines, folders and CPU use | `ps` and `lsof` with fixed arguments and the scanned PIDs, without a shell | Read-only |
+| Read memory use | the `proc_pid_rusage` system call | Read-only |
 | Find containers | `docker ps` with fixed arguments, without a shell, only when Docker owns a listening port | Read-only |
 | Kill a process | the `kill` system call with SIGTERM or SIGKILL | Only after confirmation in the menu, or when you pass `--kill` |
 | Stop a container | `docker stop <id>` (or `docker kill <id>` with `--force`), without a shell | Only after confirmation in the menu, or when you pass `--kill` |
@@ -387,6 +409,12 @@ Which project is using port 3000?
 
 ```bash
 killport --json --port 3000 | jq -r '.[].cwd'
+```
+
+Which processes holding ports use the most memory?
+
+```bash
+killport --json | jq -r 'unique_by(.pid) | sort_by(-(.memoryBytes // 0))[] | "\((.memoryBytes // 0) / 1048576 | floor) MB  \(.process) :\(.port)"'
 ```
 
 Count listening ports:

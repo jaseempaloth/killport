@@ -376,6 +376,8 @@ mod tests {
             command: UNKNOWN.to_owned(),
             cwd: UNKNOWN.to_owned(),
             container: None,
+            cpu_percent: None,
+            memory_bytes: None,
         }
     }
 

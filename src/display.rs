@@ -9,7 +9,7 @@ use std::time::Duration;
 use anstyle::{Ansi256Color, AnsiColor, Color, RgbColor, Style};
 use indicatif::{ProgressBar, ProgressStyle};
 
-use crate::ports::{PortEntry, UNKNOWN};
+use crate::ports::{CpuPercent, PortEntry, UNKNOWN};
 use crate::safety::{self, Label, Level};
 
 /// A spinner with `message` on stderr until `finish_and_clear` is called.
@@ -33,12 +33,13 @@ const COMPACT_BELOW: usize = 70;
 const FULL_FROM: usize = 110;
 
 /// Column widths, including one space of padding on each side, for
-/// `# PORT PID PROCESS USER ADDRESS PROTO TYPE`.
-const MEDIUM_WIDTHS: [usize; 8] = [5, 9, 9, 18, 13, 16, 7, 9];
-const FULL_WIDTHS: [usize; 8] = [6, 10, 10, 22, 14, 20, 8, 10];
-const HEADERS: [&str; 8] = [
-    "#", "PORT", "PID", "PROCESS", "USER", "ADDRESS", "PROTO", "TYPE",
+/// `# PORT PID PROCESS USER ADDRESS CPU RAM TYPE`.
+const MEDIUM_WIDTHS: [usize; COLUMNS] = [5, 8, 7, 16, 10, 16, 7, 8, 8];
+const FULL_WIDTHS: [usize; COLUMNS] = [6, 8, 8, 22, 14, 17, 7, 8, 9];
+const HEADERS: [&str; COLUMNS] = [
+    "#", "PORT", "PID", "PROCESS", "USER", "ADDRESS", "CPU", "RAM", "TYPE",
 ];
+const COLUMNS: usize = 9;
 const PROCESS_COLUMN: usize = 3;
 const USER_COLUMN: usize = 4;
 
@@ -169,7 +170,7 @@ pub fn stdout_columns() -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
     Compact,
-    Table([usize; 8]),
+    Table([usize; COLUMNS]),
 }
 
 pub fn layout_for(columns: usize) -> Layout {
@@ -235,7 +236,7 @@ pub fn render_json(ports: &[PortEntry]) -> String {
 /// the USER column: PROCESS takes its width.
 fn render_table(
     ports: &[PortEntry],
-    widths: &[usize; 8],
+    widths: &[usize; COLUMNS],
     home: Option<&str>,
     show_user: bool,
     theme: &Theme,
@@ -314,7 +315,8 @@ fn render_table(
             (printable(shown_name(entry)), theme.process),
             (printable(&entry.user), theme.user),
             (printable(&entry.local_address), theme.dim),
-            (entry.protocol.as_str().to_owned(), theme.muted),
+            (cpu_text(entry), theme.muted),
+            (memory_text(entry), theme.muted),
             (label.as_str().to_owned(), theme.level(label.level())),
         ];
         if !show_user {
@@ -423,6 +425,42 @@ fn shown_name(entry: &PortEntry) -> &str {
         .container
         .as_ref()
         .map_or(&entry.process, |container| &container.name)
+}
+
+/// The CPU column, at most 5 characters: `11.7%`, or `312%` from 100 up. `-` when unknown,
+/// and for a container row, whose process is Docker's forwarder rather than the container.
+fn cpu_text(entry: &PortEntry) -> String {
+    match entry.cpu_percent.map(CpuPercent::as_f64) {
+        Some(percent) if entry.container.is_none() => {
+            if percent < 100.0 {
+                format!("{percent:.1}%")
+            } else {
+                format!("{percent:.0}%")
+            }
+        }
+        _ => UNKNOWN.to_owned(),
+    }
+}
+
+/// The RAM column, at most 6 characters: `207 MB`, `1.4 GB` or `12 GB`, in units of 1024
+/// like Activity Monitor. `-` in the same cases as [`cpu_text`].
+fn memory_text(entry: &PortEntry) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let Some(bytes) = entry.memory_bytes.filter(|_| entry.container.is_none()) else {
+        return UNKNOWN.to_owned();
+    };
+    // Exact up to 2^53 bytes, far more memory than any Mac has.
+    let mb = bytes as f64 / MB;
+    let gb = mb / 1024.0;
+    if mb < 1.0 {
+        "<1 MB".to_owned()
+    } else if mb < 999.5 {
+        format!("{mb:.0} MB")
+    } else if gb < 9.95 {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{gb:.0} GB")
+    }
 }
 
 /// The labels the footer lists as "review first". `db` and `docker` are named only when
@@ -548,10 +586,11 @@ mod tests {
     /// The home folder the sample folders are under.
     const HOME: Option<&str> = Some("/Users/dev");
 
-    /// The fixtures keep the columns, widths and text of killport v1.0.0 (the JavaScript
-    /// version), and add a folder line under each row. The folders cover a system
-    /// service's `/`, a project under the home folder, one that can't be read, and one
-    /// too long for any layout.
+    /// The fixtures keep the table width and text of killport v1.0.0 (the JavaScript
+    /// version), add a folder line under each row, and show CPU and RAM instead of the
+    /// protocol. The folders cover a system service's `/`, a project under the home
+    /// folder, one that can't be read, and one too long for any layout. The CPU and RAM
+    /// values cover another user's process, whose memory can't be read, and the widest.
     fn sample_ports() -> Vec<PortEntry> {
         let entry =
             |port, pid, process: &str, user: &str, address: &str, protocol, cwd: &str| PortEntry {
@@ -565,8 +604,10 @@ mod tests {
                 command: format!("{process} --serve"),
                 cwd: cwd.to_owned(),
                 container: None,
+                cpu_percent: None,
+                memory_bytes: None,
             };
-        vec![
+        let mut ports = vec![
             entry(80, 1, "nginx", "root", "0.0.0.0", Protocol::Tcp, "/"),
             entry(
                 3000,
@@ -595,7 +636,17 @@ mod tests {
                 Protocol::Tcp6,
                 "/Users/dev/Library/Application Support/Code/User/workspaceStorage/0123456789abcdef0123456789abcdef/language-server",
             ),
-        ]
+        ];
+        for (entry, (cpu, memory)) in ports.iter_mut().zip([
+            ("0.0", None),
+            ("11.7", Some(207 << 20)),
+            ("0.2", Some(1 << 19)),
+            ("1312.4", Some(1434 << 20)),
+        ]) {
+            entry.cpu_percent = CpuPercent::parse(cpu);
+            entry.memory_bytes = memory;
+        }
+        ports
     }
 
     fn plain(text: &str) -> String {
@@ -606,12 +657,15 @@ mod tests {
     fn layout_switches_at_70_and_110_columns() {
         assert_eq!(layout_for(69), Layout::Compact);
         assert_eq!(layout_for(70), Layout::Table(MEDIUM_WIDTHS));
-        assert_eq!(layout_for(96), Layout::Table([5, 9, 9, 18, 13, 16, 7, 9]));
+        assert_eq!(
+            layout_for(96),
+            Layout::Table([5, 8, 7, 16, 10, 16, 7, 8, 8])
+        );
         assert_eq!(layout_for(109), Layout::Table(MEDIUM_WIDTHS));
         assert_eq!(layout_for(110), Layout::Table(FULL_WIDTHS));
         assert_eq!(
             layout_for(120),
-            Layout::Table([6, 10, 10, 22, 14, 20, 8, 10])
+            Layout::Table([6, 8, 8, 22, 14, 17, 7, 8, 9])
         );
     }
 
@@ -731,7 +785,7 @@ mod tests {
         );
         // Only the top line has `┬`: every other line meets the bars above it.
         assert_eq!(output.lines().filter(|line| line.contains('┬')).count(), 1);
-        assert!(output.contains("└──────┴──────────┴"), "{output}");
+        assert!(output.contains("└──────┴────────┴"), "{output}");
     }
 
     #[test]
@@ -859,11 +913,11 @@ mod tests {
     }
 
     #[test]
-    fn json_keeps_the_v1_format_and_key_order_then_adds_command_cwd_and_container() {
+    fn json_keeps_the_v1_format_and_key_order_then_adds_the_newer_keys() {
         let ports = &sample_ports()[1..2];
         assert_eq!(
             render_json(ports),
-            "[\n  {\n    \"protocol\": \"TCP\",\n    \"localAddress\": \"127.0.0.1\",\n    \"port\": 3000,\n    \"pid\": 12345,\n    \"process\": \"node\",\n    \"user\": \"dev\",\n    \"state\": \"LISTEN\",\n    \"command\": \"node --serve\",\n    \"cwd\": \"/Users/dev/Developer/app\",\n    \"container\": null\n  }\n]\n"
+            "[\n  {\n    \"protocol\": \"TCP\",\n    \"localAddress\": \"127.0.0.1\",\n    \"port\": 3000,\n    \"pid\": 12345,\n    \"process\": \"node\",\n    \"user\": \"dev\",\n    \"state\": \"LISTEN\",\n    \"command\": \"node --serve\",\n    \"cwd\": \"/Users/dev/Developer/app\",\n    \"container\": null,\n    \"cpuPercent\": 11.7,\n    \"memoryBytes\": 217055232\n  }\n]\n"
         );
         assert_eq!(render_json(&[]), "[]\n");
     }
@@ -914,6 +968,8 @@ mod tests {
                 id: "4f2a9c1b7e3d".to_owned(),
                 name: name.to_owned(),
             }),
+            cpu_percent: CpuPercent::parse("87.6"),
+            memory_bytes: Some(156 << 20),
         };
         ports.push(docker(5432, Some("web-postgres-1")));
         ports.push(docker(6379, None));
@@ -953,6 +1009,67 @@ mod tests {
 
             assert!(output.contains("app/check/docker"), "{columns} columns");
         }
+    }
+
+    #[test]
+    fn local_network_addresses_are_shown_whole() {
+        let mut ports = sample_ports();
+        ports[1].local_address = "192.168.220.16".to_owned();
+        for columns in [96, 120] {
+            let output = plain(&render_ports(
+                &ports,
+                columns,
+                HOME,
+                None,
+                &Theme::new(true),
+            ));
+            assert!(output.contains(" 192.168.220.16 "), "{columns}: {output}");
+        }
+    }
+
+    #[test]
+    fn cpu_and_ram_fit_their_columns() {
+        let mut entry = sample_ports().remove(1);
+        for (cpu, expected) in [
+            ("0.0", "0.0%"),
+            ("99.9", "99.9%"),
+            ("100.0", "100%"),
+            ("2399.6", "2400%"),
+        ] {
+            entry.cpu_percent = CpuPercent::parse(cpu);
+            assert_eq!(cpu_text(&entry), expected);
+        }
+        const MB: u64 = 1 << 20;
+        for (bytes, expected) in [
+            (0, "<1 MB"),
+            (MB, "1 MB"),
+            (207 * MB, "207 MB"),
+            (999 * MB, "999 MB"),
+            (1000 * MB, "1.0 GB"),
+            (1434 * MB, "1.4 GB"),
+            (10_188 * MB, "9.9 GB"),
+            (10_189 * MB, "10 GB"),
+            (512 * 1024 * MB, "512 GB"),
+        ] {
+            entry.memory_bytes = Some(bytes);
+            assert_eq!(memory_text(&entry), expected, "{bytes}");
+            assert!(expected.len() <= 6);
+        }
+        entry.cpu_percent = None;
+        entry.memory_bytes = None;
+        assert_eq!(
+            (cpu_text(&entry), memory_text(&entry)),
+            ("-".into(), "-".into())
+        );
+    }
+
+    #[test]
+    fn container_rows_hide_dockers_own_cpu_and_ram() {
+        let ports = docker_ports();
+        let cells = |entry| (cpu_text(entry), memory_text(entry));
+        assert_eq!(cells(&ports[4]), ("-".to_owned(), "-".to_owned()));
+        // Without a known container the row is Docker's own process, so its figures fit.
+        assert_eq!(cells(&ports[5]), ("87.6%".to_owned(), "156 MB".to_owned()));
     }
 
     #[test]
