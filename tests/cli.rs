@@ -29,7 +29,7 @@ fn version_prints_name_and_v_prefixed_version() {
             .arg(flag)
             .assert()
             .success()
-            .stdout("killport v2.0.0\n");
+            .stdout("killport v2.0.1\n");
     }
 }
 
